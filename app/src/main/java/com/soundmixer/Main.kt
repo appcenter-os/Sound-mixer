@@ -47,7 +47,11 @@ object Engine {
     @Volatile var note: String = "Waiting for sound…"
     var onChange: (() -> Unit)? = null
 
-    private class Fx(val dp: DynamicsProcessing?, val bb: BassBoost?)
+    private class Fx(val dp: DynamicsProcessing?, val bb: BassBoost?) {
+        val last = FloatArray(32) { Float.NaN }
+        var lastGain = Float.NaN
+        var lastBass = -1
+    }
     private val lock = Any()
     private val visLock = Any()
     private val sessions = HashMap<Int, Fx>()
@@ -112,24 +116,41 @@ object Engine {
     fun apply() {
         synchronized(lock) {
             for (fx in sessions.values) {
-                try { fx.bb?.setStrength((bass * 1000).toInt().toShort()) } catch (e: Throwable) {}
+                val bs = (bass * 1000).toInt()
+                if (bs != fx.lastBass) {
+                    try { fx.bb?.setStrength(bs.toShort()) } catch (e: Throwable) {}
+                    fx.lastBass = bs
+                }
                 val dp = fx.dp ?: continue
                 try {
-                    for (c in 0 until 2) {
-                        for (b in 0 until 32) {
+                    for (b in 0 until 32) {
+                        val g = bands[b] + bassCurve(b)
+                        if (!(abs(g - fx.last[b]) < 0.01f)) {
                             val cut = min(20000.0, freqs[b] * 1.1178).toFloat()
-                            dp.setPreEqBandByChannelIndex(c, b, DynamicsProcessing.EqBand(true, cut, bands[b] + bassCurve(b)))
+                            dp.setPreEqBandAllChannelsTo(b, DynamicsProcessing.EqBand(true, cut, g))
+                            fx.last[b] = g
                         }
                     }
-                    dp.setInputGainAllChannelsTo(gainDb)
+                    if (!(abs(gainDb - fx.lastGain) < 0.01f)) {
+                        dp.setInputGainAllChannelsTo(gainDb)
+                        fx.lastGain = gainDb
+                    }
                 } catch (e: Throwable) {}
             }
         }
     }
 
+    private val worker = HandlerThread("fx").apply { start() }
+    private val wh = Handler(worker.looper)
+    @Volatile private var pending = false
+    private val applyTask = Runnable { pending = false; apply() }
+    fun requestApply() {
+        if (!pending) { pending = true; wh.postDelayed(applyTask, 30) }
+    }
+
     fun reset() {
         for (i in 0 until 32) bands[i] = 0f
-        apply()
+        requestApply()
     }
 
     fun attach() {
@@ -147,7 +168,7 @@ object Engine {
                     override fun onFftDataCapture(vz: Visualizer?, fft: ByteArray?, sr: Int) {
                         if (fft != null) onFft(fft, sr)
                     }
-                }, 10000, false, true)
+                }, Visualizer.getMaxCaptureRate(), false, true)
                 v.setEnabled(true)
                 vis = v
                 visOk = true
@@ -281,6 +302,7 @@ class KnobView(c: Context, private val def: Float, private val fmt: (Float) -> S
     var v = def
     private val d = c.resources.displayMetrics.density
     private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val oval = RectF()
     private var x0 = 0f
     private var y0 = 0f
     private var v0 = 0f
@@ -299,7 +321,7 @@ class KnobView(c: Context, private val def: Float, private val fmt: (Float) -> S
         val cx = width / 2f
         val cy = height / 2f
         val r = width / 2f - 8 * d
-        val oval = RectF(cx - r, cy - r, cx + r, cy + r)
+        oval.set(cx - r, cy - r, cx + r, cy + r)
         p.style = Paint.Style.STROKE
         p.strokeWidth = 6 * d
         p.strokeCap = Paint.Cap.ROUND
@@ -351,19 +373,21 @@ class SpectrumView(c: Context) : View(c) {
     private val p = Paint(Paint.ANTI_ALIAS_FLAG)
     private val disp = FloatArray(32)
 
+    override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
+        p.shader = LinearGradient(0f, h.toFloat(), 0f, 0f, intArrayOf(CYAN, VIO, GOLD), floatArrayOf(0f, 0.6f, 1f), Shader.TileMode.CLAMP)
+    }
+
     override fun onDraw(cv: Canvas) {
         val w = width.toFloat()
         val h = height.toFloat()
-        p.shader = LinearGradient(0f, h, 0f, 0f, intArrayOf(CYAN, VIO, GOLD), floatArrayOf(0f, 0.6f, 1f), Shader.TileMode.CLAMP)
         val bw = w / 32
         for (i in 0 until 32) {
             val db = 20 * log10(Engine.level[i] + 0.05f)
             val tgt = ((db + 10) / 50f).coerceIn(0f, 1f)
-            disp[i] = if (tgt > disp[i]) tgt else disp[i] * 0.88f + tgt * 0.12f
+            disp[i] += (tgt - disp[i]) * (if (tgt > disp[i]) 0.5f else 0.14f)
             val bh = max(3 * d, disp[i] * (h - 8 * d))
             cv.drawRoundRect(i * bw + bw * 0.15f, h - bh, i * bw + bw * 0.85f, h, bw * 0.2f, bw * 0.2f, p)
         }
-        p.shader = null
     }
 }
 
@@ -374,10 +398,19 @@ class EqView(c: Context, private val onUser: () -> Unit) : View(c) {
 
     private fun top(row: Int) = row * height / 2f + 24 * d
     private fun bot(row: Int) = (row + 1) * height / 2f - 26 * d
-    private fun lab(f: Double): String =
+    private val shown = FloatArray(32)
+    private val labs = Array(32) { i ->
+        val f = Engine.freqs[i]
         if (f < 1000) f.roundToInt().toString() else if (f < 10000) String.format("%.1fk", f / 1000) else (f / 1000).roundToInt().toString() + "k"
+    }
 
     override fun onDraw(cv: Canvas) {
+        var anim = false
+        for (i in 0 until 32) {
+            val dd = Engine.bands[i] - shown[i]
+            if (act >= 0 || abs(dd) <= 0.02f) shown[i] = Engine.bands[i] else { shown[i] += dd * 0.3f; anim = true }
+        }
+        if (anim) postInvalidateOnAnimation()
         val colW = width / 16f
         for (row in 0..1) {
             p.style = Paint.Style.FILL
@@ -396,7 +429,7 @@ class EqView(c: Context, private val onUser: () -> Unit) : View(c) {
                 p.strokeCap = Paint.Cap.ROUND
                 p.color = 0x22FFFFFF
                 cv.drawLine(cx, y0, cx, y1, p)
-                val y = y0 + (12 - Engine.bands[i]) / 24f * (y1 - y0)
+                val y = y0 + (12 - shown[i]) / 24f * (y1 - y0)
                 p.color = CYAN
                 cv.drawLine(cx, yc, cx, y, p)
                 p.style = Paint.Style.FILL
@@ -405,7 +438,7 @@ class EqView(c: Context, private val onUser: () -> Unit) : View(c) {
                 p.color = MUTED
                 p.textSize = 9 * d
                 p.textAlign = Paint.Align.CENTER
-                cv.drawText(lab(Engine.freqs[i]), cx, y1 + 20 * d, p)
+                cv.drawText(labs[i], cx, y1 + 20 * d, p)
             }
         }
     }
@@ -415,7 +448,7 @@ class EqView(c: Context, private val onUser: () -> Unit) : View(c) {
         val y0 = top(row)
         val y1 = bot(row)
         val nv = (((12 - (y - y0) / (y1 - y0) * 24f) * 2).roundToInt() / 2f).coerceIn(-12f, 12f)
-        if (nv != Engine.bands[act]) { Engine.bands[act] = nv; Engine.apply(); invalidate() }
+        if (nv != Engine.bands[act]) { Engine.bands[act] = nv; Engine.requestApply(); invalidate() }
     }
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
@@ -452,6 +485,7 @@ class MainActivity : Activity() {
     private lateinit var log: LinearLayout
     private lateinit var logSv: ScrollView
     private var tab = 0
+    private lateinit var bgIv: ImageView
     private var ctl: MediaController? = null
     private var lastPoll = 0L
     private var artKey = ""
@@ -466,15 +500,23 @@ class MainActivity : Activity() {
 
     private val loop = object : Runnable {
         override fun run() {
-            if (tab == 0) { spec.invalidate(); updateMedia() }
-            if (tab == 1) eqv.invalidate()
             val note = if (Engine.visOk) Engine.note else "Spectrum and Auto need the Record audio permission and a playing song."
-            st.text = "Players connected: " + Engine.count() + "\n" + note
-            eqSt.text = if (Engine.auto) "Auto: " + note else "Manual: drag the bands."
-            an.text = note
-            ui.postDelayed(this, 80)
+            if (tab == 0) { setT(st, "Players connected: " + Engine.count() + "\n" + note); updateMedia() }
+            if (tab == 1) { setT(eqSt, if (Engine.auto) "Auto: " + note else "Manual: drag the bands."); if (Engine.auto) eqv.invalidate() }
+            if (tab == 2) setT(an, note)
+            ui.postDelayed(this, 250)
         }
     }
+
+    private var lastT = 0L
+    private val frameCb = object : Choreographer.FrameCallback {
+        override fun doFrame(t: Long) {
+            if (tab == 0 && t - lastT > 30_000_000L) { lastT = t; spec.invalidate() }
+            Choreographer.getInstance().postFrameCallback(this)
+        }
+    }
+
+    private fun setT(v: TextView, t: String) { if (v.text.toString() != t) v.text = t }
 
     private fun dp(x: Int) = (x * d).toInt()
     private fun tv(t: String, sz: Float, col: Int): TextView {
@@ -500,6 +542,7 @@ class MainActivity : Activity() {
         startForegroundService(Intent(this, MixerService::class.java))
         build()
         loop.run()
+        Choreographer.getInstance().postFrameCallback(frameCb)
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
@@ -508,19 +551,19 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         ui.removeCallbacks(loop)
+        Choreographer.getInstance().removeFrameCallback(frameCb)
         super.onDestroy()
     }
 
     private fun build() {
         val root = LinearLayout(this)
         root.orientation = LinearLayout.VERTICAL
-        root.setBackgroundColor(BG)
         val frame = FrameLayout(this)
         root.addView(frame, lp(-1, 0, 1f))
         pages = arrayOf(mixerPage(), eqPage(), aiPage())
         for (pg in pages) frame.addView(pg, FrameLayout.LayoutParams(-1, -1))
         val nav = LinearLayout(this)
-        nav.setBackgroundColor(0xFF0C0D14.toInt())
+        nav.setBackgroundColor(0xCC0C0D14.toInt())
         nav.setPadding(dp(8), dp(6), dp(8), dp(8))
         val names = arrayOf("Mixer", "Equalizer", "AI")
         tabs = Array(3) { i ->
@@ -532,7 +575,17 @@ class MainActivity : Activity() {
         }
         for (t in tabs) nav.addView(t, lp(0, -2, 1f))
         root.addView(nav, lp(-1, -2))
-        setContentView(root)
+        val stack = FrameLayout(this)
+        stack.setBackgroundColor(BG)
+        bgIv = ImageView(this)
+        bgIv.scaleType = ImageView.ScaleType.CENTER_CROP
+        bgIv.alpha = 0.55f
+        stack.addView(bgIv, FrameLayout.LayoutParams(-1, -1))
+        val dim = View(this)
+        dim.setBackgroundColor(0x99070810.toInt())
+        stack.addView(dim, FrameLayout.LayoutParams(-1, -1))
+        stack.addView(root, FrameLayout.LayoutParams(-1, -1))
+        setContentView(stack)
         show(0)
         setAuto(false)
     }
@@ -557,8 +610,8 @@ class MainActivity : Activity() {
         spec = SpectrumView(this)
         spec.background = bg(0x14FFFFFF, 20)
         c.addView(spec, lp(-1, dp(150)))
-        kB = KnobView(this, 0f, { "${(it * 100).roundToInt()}%" }) { Engine.bass = it; Engine.apply() }
-        kV = KnobView(this, 0.5f, { "${((it - 0.5f) * 24).roundToInt()} dB" }) { Engine.gainDb = (it - 0.5f) * 24f; Engine.apply() }
+        kB = KnobView(this, 0f, { "${(it * 100).roundToInt()}%" }) { Engine.bass = it; Engine.requestApply() }
+        kV = KnobView(this, 0.5f, { "${((it - 0.5f) * 24).roundToInt()} dB" }) { Engine.gainDb = (it - 0.5f) * 24f; Engine.requestApply() }
         fun col(k: View, name: String): LinearLayout {
             val l = LinearLayout(this)
             l.orientation = LinearLayout.VERTICAL
@@ -652,6 +705,14 @@ class MainActivity : Activity() {
         return card
     }
 
+    private fun setBg(b: Bitmap?) {
+        try {
+            if (b == null) { bgIv.setImageDrawable(null); return }
+            bgIv.setImageBitmap(Bitmap.createScaledBitmap(b, 48, 48, true))
+            if (Build.VERSION.SDK_INT >= 31) bgIv.setRenderEffect(RenderEffect.createBlurEffect(40f, 40f, Shader.TileMode.CLAMP))
+        } catch (e: Throwable) {}
+    }
+
     private fun fmtT(ms: Long): String {
         val s = ms / 1000
         return "" + (s / 60) + ":" + (s % 60).toString().padStart(2, '0')
@@ -675,17 +736,16 @@ class MainActivity : Activity() {
         }
         val c = ctl
         if (c == null) {
-            songTv.text = "Walang tumutugtog"
-            artistTv.text = ""
-            timeTv.text = "0:00 / 0:00"
-            playTv.text = "▶"
-            artIv.setImageDrawable(null)
-            artKey = ""
+            setT(songTv, "Walang tumutugtog")
+            setT(artistTv, "")
+            setT(timeTv, "0:00 / 0:00")
+            setT(playTv, "▶")
+            if (artKey != "") { artIv.setImageDrawable(null); setBg(null); artKey = "" }
             return
         }
         val md = c.metadata
-        songTv.text = md?.getString(MediaMetadata.METADATA_KEY_TITLE) ?: "—"
-        artistTv.text = md?.getString(MediaMetadata.METADATA_KEY_ARTIST) ?: md?.getString(MediaMetadata.METADATA_KEY_ALBUM) ?: ""
+        setT(songTv, md?.getString(MediaMetadata.METADATA_KEY_TITLE) ?: "—")
+        setT(artistTv, md?.getString(MediaMetadata.METADATA_KEY_ARTIST) ?: md?.getString(MediaMetadata.METADATA_KEY_ALBUM) ?: "")
         loadArt(md)
         val ps = c.playbackState
         val dur = md?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: 0L
@@ -693,11 +753,12 @@ class MainActivity : Activity() {
         val playing = ps != null && ps.state == PlaybackState.STATE_PLAYING
         if (ps != null && playing) pos += ((SystemClock.elapsedRealtime() - ps.lastPositionUpdateTime) * ps.playbackSpeed).toLong()
         pos = pos.coerceIn(0L, if (dur > 0) dur else Long.MAX_VALUE)
-        playTv.text = if (playing) "❚❚" else "▶"
-        timeTv.text = fmtT(pos) + " / " + fmtT(dur)
+        setT(playTv, if (playing) "❚❚" else "▶")
+        setT(timeTv, fmtT(pos) + " / " + fmtT(dur))
         if (!seeking) {
-            seekBar.max = max(1, dur.toInt())
-            seekBar.progress = pos.toInt()
+            val mx = max(1, dur.toInt())
+            if (seekBar.max != mx) seekBar.max = mx
+            if (seekBar.progress != pos.toInt()) seekBar.progress = pos.toInt()
         }
     }
 
@@ -708,14 +769,15 @@ class MainActivity : Activity() {
         val key = (md.getString(MediaMetadata.METADATA_KEY_TITLE) ?: "") + "|" + (uri ?: "") + "|" + (bmp != null)
         if (key == artKey) return
         artKey = key
-        if (bmp != null) { artIv.setImageBitmap(bmp); return }
+        if (bmp != null) { artIv.setImageBitmap(bmp); setBg(bmp); return }
         artIv.setImageDrawable(null)
+        setBg(null)
         if (uri == null) return
         Thread {
             try {
                 val b = if (uri.startsWith("http")) BitmapFactory.decodeStream(URL(uri).openStream())
                 else contentResolver.openInputStream(Uri.parse(uri))?.use { BitmapFactory.decodeStream(it) }
-                if (b != null) runOnUiThread { if (key == artKey) artIv.setImageBitmap(b) }
+                if (b != null) runOnUiThread { if (key == artKey) { artIv.setImageBitmap(b); setBg(b) } }
             } catch (e: Throwable) {}
         }.start()
     }
@@ -830,7 +892,7 @@ class MainActivity : Activity() {
 
     private fun bump(lo: Double, hi: Double, db: Float) {
         for (i in 0 until 32) if (Engine.freqs[i] in lo..hi) Engine.bands[i] = (Engine.bands[i] + db).coerceIn(-12f, 12f)
-        Engine.apply()
+        Engine.requestApply()
         eqv.invalidate()
     }
 
