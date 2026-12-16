@@ -45,7 +45,27 @@ object Engine {
     var bass = 0f
     var surround = 0f
     var gainDb = 0f
+    @Volatile var enabled = true
+    val autoTarget = FloatArray(32)
+    private var autoRunning = false
+    private val autoTask: Runnable = object : Runnable {
+        override fun run() {
+            if (!auto) { autoRunning = false; return }
+            if (enabled) {
+                for (i in 0 until 32) bands[i] += (autoTarget[i] - bands[i]) * 0.12f
+                apply(0.12f)
+            }
+            wh.postDelayed(this, 60)
+        }
+    }
     var auto = false
+        set(v) {
+            field = v
+            if (v) {
+                for (i in 0 until 32) autoTarget[i] = bands[i]
+                if (!autoRunning) { autoRunning = true; wh.post(autoTask) }
+            }
+        }
     @Volatile var silent = true
     @Volatile var visOk = false
     @Volatile var visErr = ""
@@ -56,6 +76,7 @@ object Engine {
 
     private class Fx(val dp: DynamicsProcessing?, val bb: BassBoost?, val vz: Virtualizer?) {
         var lastSur = -1
+        var lastOn = true
         val last = FloatArray(32) { Float.NaN }
         var lastGain = Float.NaN
         var lastBass = -1
@@ -128,9 +149,20 @@ object Engine {
         }
     }
 
-    fun apply() {
+    fun apply(eps: Float = 0.01f) {
         synchronized(lock) {
             for (fx in sessions.values) {
+                if (fx.lastOn != enabled) {
+                    try { fx.dp?.setEnabled(enabled) } catch (e: Throwable) {}
+                    try { fx.bb?.setEnabled(enabled) } catch (e: Throwable) {}
+                    try { fx.vz?.setEnabled(enabled) } catch (e: Throwable) {}
+                    fx.lastOn = enabled
+                    fx.last.fill(Float.NaN)
+                    fx.lastGain = Float.NaN
+                    fx.lastBass = -1
+                    fx.lastSur = -1
+                }
+                if (!enabled) continue
                 val bs = (bass * 1000).toInt()
                 if (bs != fx.lastBass) {
                     try { fx.bb?.setStrength(bs.toShort()) } catch (e: Throwable) {}
@@ -145,7 +177,7 @@ object Engine {
                 try {
                     for (b in 0 until 32) {
                         val g = bands[b] + bassCurve(b)
-                        if (!(abs(g - fx.last[b]) < 0.01f)) {
+                        if (!(abs(g - fx.last[b]) < eps)) {
                             val cut = min(20000.0, freqs[b] * 1.1178).toFloat()
                             dp.setPreEqBandAllChannelsTo(b, DynamicsProcessing.EqBand(true, cut, g))
                             fx.last[b] = g
@@ -250,7 +282,7 @@ object Engine {
         }
         val iss = issues()
         note = if (iss.isEmpty()) "Sounds balanced" else "Hearing: " + iss.joinToString(", ")
-        if (!auto) return
+        if (!auto || !enabled) return
         val now = SystemClock.uptimeMillis()
         if (now - lastAuto < 250) return
         lastAuto = now
@@ -268,8 +300,7 @@ object Engine {
             av += tg
         }
         av /= 32f
-        for (i in 0 until 32) bands[i] = (bands[i] + (t[i] - av - bands[i]) * 0.15f).coerceIn(-12f, 12f)
-        apply()
+        for (i in 0 until 32) autoTarget[i] = (t[i] - av).coerceIn(-12f, 12f)
     }
 
     fun issues(): List<String> {
@@ -313,6 +344,7 @@ class MixerService : Service() {
         f.addAction(AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION)
         f.addAction(AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION)
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(rx, f, Context.RECEIVER_EXPORTED) else registerReceiver(rx, f)
+        Engine.enabled = getSharedPreferences("mix", MODE_PRIVATE).getBoolean("on", true)
         Engine.open(0)
     }
 
@@ -542,6 +574,8 @@ class MainActivity : Activity() {
     private lateinit var kB: KnobView
     private lateinit var kV: KnobView
     private lateinit var permTv: TextView
+    private lateinit var powerTv: TextView
+    private var lastE = 0L
     private var lastAtt = 0L
     private lateinit var kVol: KnobView
     private lateinit var kSur: KnobView
@@ -587,6 +621,7 @@ class MainActivity : Activity() {
             val note = if (!granted) "Hindi gagana ang spectrum at Auto kung walang Record audio permission."
                 else if (!Engine.visOk) "Spectrum error: " + Engine.visErr
                 else if (playingNow && nowT - Engine.lastFft > 4000) "Naghihintay ng data mula sa Android…"
+                else if (!Engine.enabled) "Naka-OFF ang mixer. Normal ang tunog."
                 else Engine.note
             if (tab == 0) setT(st, "Players connected: " + Engine.count() + "\n" + note)
             updateMedia()
@@ -606,6 +641,7 @@ class MainActivity : Activity() {
         override fun doFrame(t: Long) {
             if (tab == 0 && t - lastT > 30_000_000L) { lastT = t; spec.invalidate() }
             if (aurora.visibility == View.VISIBLE && t - lastA > 40_000_000L) { lastA = t; aurora.invalidate() }
+            if (tab == 1 && Engine.auto && t - lastE > 33_000_000L) { lastE = t; eqv.invalidate() }
             Choreographer.getInstance().postFrameCallback(this)
         }
     }
@@ -703,7 +739,16 @@ class MainActivity : Activity() {
         val c = LinearLayout(this)
         c.orientation = LinearLayout.VERTICAL
         c.setPadding(dp(16), dp(12), dp(16), dp(8))
-        c.addView(tv("Sound Mixer", 26f, GOLD))
+        val hdr = LinearLayout(this)
+        hdr.gravity = Gravity.CENTER_VERTICAL
+        hdr.addView(tv("Sound Mixer", 26f, GOLD), lp(0, -2, 1f))
+        powerTv = tv("ON", 14f, DARK)
+        powerTv.gravity = Gravity.CENTER
+        powerTv.setPadding(dp(18), dp(8), dp(18), dp(8))
+        powerTv.setOnClickListener { setPower(!Engine.enabled) }
+        hdr.addView(powerTv, lp(-2, -2))
+        c.addView(hdr)
+        setPower(getSharedPreferences("mix", MODE_PRIVATE).getBoolean("on", true))
         st = tv("", 12f, MUTED)
         st.setPadding(0, dp(2), 0, dp(8))
         c.addView(st)
@@ -950,6 +995,15 @@ class MainActivity : Activity() {
         return c
     }
 
+    private fun setPower(on: Boolean) {
+        Engine.enabled = on
+        Engine.requestApply()
+        getSharedPreferences("mix", MODE_PRIVATE).edit().putBoolean("on", on).apply()
+        powerTv.text = if (on) "ON" else "OFF"
+        powerTv.setTextColor(if (on) DARK else TX)
+        powerTv.background = if (on) bg(GOLD, 16) else bg(0x40FFFFFF, 16)
+    }
+
     private fun setAuto(a: Boolean) {
         Engine.auto = a
         mM.background = if (!a) bg(GOLD, 12) else null
@@ -1098,6 +1152,8 @@ class MainActivity : Activity() {
                 if (hasSnap) { restore(); "Ibinalik ko na sa dati." } else "Wala pa akong nababago, kaya wala pang maibabalik."
             has("^(ulit|again|mas pa|pa more|more|konti pa|dagdagan pa)") ->
                 lastDo?.let { it() } ?: "Wala pa akong nagagawang pagbabago. Sabihin mo muna kung ano ang gusto mo."
+            has("mixer.*(off|patay)|(off|patay).*mixer|bypass|normal na tunog") -> { setPower(false); "Naka-OFF na ang mixer. Normal na ang tunog ngayon." }
+            has("mixer.*\\bon\\b|buksan.*mixer|i-on.*mixer") -> { setPower(true); "Naka-ON na ulit ang mixer." }
             has("\\b(next|skip)\\b|susunod") -> if (tc == null) noCtl else { tc.skipToNext(); "Sige, susunod na kanta." }
             has("\\b(prev|previous)\\b|nakaraan|dating kanta") -> if (tc == null) noCtl else { tc.skipToPrevious(); "Balik sa nakaraang kanta." }
             has("\\bpause\\b|tigil|hinto|\\bstop\\b|patayin") -> if (tc == null) noCtl else { tc.pause(); "Naka-pause na." }
