@@ -6,9 +6,11 @@ import android.content.*
 import android.content.pm.ServiceInfo
 import android.graphics.*
 import android.graphics.drawable.GradientDrawable
+import android.media.AudioManager
 import android.media.audiofx.AudioEffect
 import android.media.audiofx.BassBoost
 import android.media.audiofx.DynamicsProcessing
+import android.media.audiofx.Virtualizer
 import android.media.audiofx.Visualizer
 import android.content.res.ColorStateList
 import android.media.MediaMetadata
@@ -40,6 +42,7 @@ object Engine {
     val level = FloatArray(32)
     val rep = FloatArray(6)
     var bass = 0f
+    var surround = 0f
     var gainDb = 0f
     var auto = false
     @Volatile var silent = true
@@ -47,7 +50,8 @@ object Engine {
     @Volatile var note: String = "Waiting for sound…"
     var onChange: (() -> Unit)? = null
 
-    private class Fx(val dp: DynamicsProcessing?, val bb: BassBoost?) {
+    private class Fx(val dp: DynamicsProcessing?, val bb: BassBoost?, val vz: Virtualizer?) {
+        var lastSur = -1
         val last = FloatArray(32) { Float.NaN }
         var lastGain = Float.NaN
         var lastBass = -1
@@ -83,8 +87,14 @@ object Engine {
                 b.setEnabled(true)
                 bb = b
             } catch (e: Throwable) { bb = null }
-            if (dp == null && bb == null) return
-            sessions[id] = Fx(dp, bb)
+            var vz: Virtualizer? = null
+            try {
+                val z = Virtualizer(0, id)
+                z.setEnabled(true)
+                vz = z
+            } catch (e: Throwable) { vz = null }
+            if (dp == null && bb == null && vz == null) return
+            sessions[id] = Fx(dp, bb, vz)
             apply()
         }
         attach()
@@ -97,6 +107,7 @@ object Engine {
             if (fx != null) {
                 try { fx.dp?.release() } catch (e: Throwable) {}
                 try { fx.bb?.release() } catch (e: Throwable) {}
+                try { fx.vz?.release() } catch (e: Throwable) {}
             }
         }
         attach()
@@ -120,6 +131,11 @@ object Engine {
                 if (bs != fx.lastBass) {
                     try { fx.bb?.setStrength(bs.toShort()) } catch (e: Throwable) {}
                     fx.lastBass = bs
+                }
+                val ss = (surround * 1000).toInt()
+                if (ss != fx.lastSur) {
+                    try { fx.vz?.setStrength(ss.toShort()) } catch (e: Throwable) {}
+                    fx.lastSur = ss
                 }
                 val dp = fx.dp ?: continue
                 try {
@@ -303,6 +319,8 @@ class KnobView(c: Context, private val def: Float, private val fmt: (Float) -> S
     private val d = c.resources.displayMetrics.density
     private val p = Paint(Paint.ANTI_ALIAS_FLAG)
     private val oval = RectF()
+    var sizeDp = 132
+    var dragging = false
     private var dv = def
     private var x0 = 0f
     private var y0 = 0f
@@ -312,9 +330,10 @@ class KnobView(c: Context, private val def: Float, private val fmt: (Float) -> S
     private var moved = false
 
     fun set(nv: Float) { v = nv.coerceIn(0f, 1f); cb(v); invalidate() }
+    fun show(nv: Float) { v = nv.coerceIn(0f, 1f); invalidate() }
 
     override fun onMeasure(w: Int, h: Int) {
-        val s = (132 * d).toInt()
+        val s = (sizeDp * d).toInt()
         setMeasuredDimension(s, s)
     }
 
@@ -342,7 +361,7 @@ class KnobView(c: Context, private val def: Float, private val fmt: (Float) -> S
             cx + (cos(a) * r * 0.72).toFloat(), cy + (sin(a) * r * 0.72).toFloat(), p)
         p.style = Paint.Style.FILL
         p.color = TX
-        p.textSize = 17 * d
+        p.textSize = 17 * d * sizeDp / 132f
         p.textAlign = Paint.Align.CENTER
         cv.drawText(fmt(v), cx, cy + 6 * d, p)
     }
@@ -351,7 +370,7 @@ class KnobView(c: Context, private val def: Float, private val fmt: (Float) -> S
         when (e.action) {
             MotionEvent.ACTION_DOWN -> {
                 parent?.requestDisallowInterceptTouchEvent(true)
-                x0 = e.x; y0 = e.y; v0 = v; moved = false; t0 = e.eventTime
+                x0 = e.x; y0 = e.y; v0 = v; moved = false; t0 = e.eventTime; dragging = true
             }
             MotionEvent.ACTION_MOVE -> {
                 val dv = ((y0 - e.y) + (e.x - x0)) / (200 * d)
@@ -359,7 +378,9 @@ class KnobView(c: Context, private val def: Float, private val fmt: (Float) -> S
                 v = (v0 + dv).coerceIn(0f, 1f)
                 cb(v); invalidate()
             }
+            MotionEvent.ACTION_CANCEL -> dragging = false
             MotionEvent.ACTION_UP -> {
+                dragging = false
                 if (!moved && e.eventTime - t0 < 250) {
                     if (e.eventTime - tap < 350) set(def)
                     tap = e.eventTime
@@ -508,6 +529,10 @@ class MainActivity : Activity() {
     private lateinit var eqv: EqView
     private lateinit var kB: KnobView
     private lateinit var kV: KnobView
+    private lateinit var kVol: KnobView
+    private lateinit var kSur: KnobView
+    private var lastVol = -1
+    private val am by lazy { getSystemService(AudioManager::class.java) }
     private lateinit var st: TextView
     private lateinit var an: TextView
     private lateinit var eqSt: TextView
@@ -540,6 +565,11 @@ class MainActivity : Activity() {
             updateMedia()
             if (tab == 1) { setT(eqSt, if (Engine.auto) "Auto: " + note else "Manual: drag the bands."); if (Engine.auto) eqv.invalidate() }
             if (tab == 2) setT(an, note)
+            val curV = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+            if (curV != lastVol && !kVol.dragging) {
+                lastVol = curV
+                kVol.show(curV.toFloat() / max(1, am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)))
+            }
             ui.postDelayed(this, 250)
         }
     }
@@ -641,44 +671,61 @@ class MainActivity : Activity() {
     private fun mixerPage(): View {
         val c = LinearLayout(this)
         c.orientation = LinearLayout.VERTICAL
-        c.setPadding(dp(16), dp(16), dp(16), dp(8))
-        c.addView(tv("Sound Mixer", 28f, GOLD))
-        st = tv("", 13f, MUTED)
-        st.setPadding(0, dp(4), 0, dp(12))
+        c.setPadding(dp(16), dp(12), dp(16), dp(8))
+        c.addView(tv("Sound Mixer", 26f, GOLD))
+        st = tv("", 12f, MUTED)
+        st.setPadding(0, dp(2), 0, dp(8))
         c.addView(st)
         spec = SpectrumView(this)
         spec.background = bg(0x38000000, 20)
-        c.addView(spec, lp(-1, dp(150)))
+        c.addView(spec, lp(-1, dp(110)))
         kB = KnobView(this, 0f, { "${(it * 100).roundToInt()}%" }) { Engine.bass = it; Engine.requestApply() }
         kV = KnobView(this, 0.5f, { "${((it - 0.5f) * 24).roundToInt()} dB" }) { Engine.gainDb = (it - 0.5f) * 24f; Engine.requestApply() }
+        kVol = KnobView(this, 0.5f, { "${(it * 100).roundToInt()}%" }) {
+            try {
+                val mx = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                am.setStreamVolume(AudioManager.STREAM_MUSIC, (it * mx).roundToInt(), 0)
+            } catch (e: Throwable) {}
+        }
+        kSur = KnobView(this, 0f, { "${(it * 100).roundToInt()}%" }) { Engine.surround = it; Engine.requestApply() }
+        for (k in arrayOf(kB, kV, kVol, kSur)) k.sizeDp = 104
+        kVol.show(am.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat() / max(1, am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)))
         fun col(k: View, name: String): LinearLayout {
             val l = LinearLayout(this)
             l.orientation = LinearLayout.VERTICAL
             l.gravity = Gravity.CENTER_HORIZONTAL
             l.addView(k)
             val t = tv(name, 14f, TX)
-            t.setPadding(0, dp(8), 0, 0)
+            t.setPadding(0, dp(6), 0, 0)
             l.addView(t)
             return l
         }
-        val kr = LinearLayout(this)
-        kr.setPadding(0, dp(24), 0, 0)
-        kr.addView(col(kB, "Bass Booster"), lp(0, -2, 1f))
-        kr.addView(col(kV, "Volume Gain"), lp(0, -2, 1f))
-        c.addView(kr)
-        val ml = lp(-1, -2)
-        ml.topMargin = dp(20)
-        c.addView(mediaCard(), ml)
+        val r1 = LinearLayout(this)
+        r1.setPadding(0, dp(14), 0, 0)
+        r1.addView(col(kB, "Bass Booster"), lp(0, -2, 1f))
+        r1.addView(col(kV, "Volume Gain"), lp(0, -2, 1f))
+        val r2 = LinearLayout(this)
+        r2.setPadding(0, dp(10), 0, dp(8))
+        r2.addView(col(kVol, "Volume"), lp(0, -2, 1f))
+        r2.addView(col(kSur, "Surround"), lp(0, -2, 1f))
+        c.addView(r1)
+        c.addView(r2)
         val sv = ScrollView(this)
         sv.addView(c)
-        return sv
+        val page = LinearLayout(this)
+        page.orientation = LinearLayout.VERTICAL
+        page.addView(sv, lp(-1, 0, 1f))
+        val ml = lp(-1, -2)
+        ml.setMargins(dp(16), dp(8), dp(16), dp(12))
+        page.addView(mediaCard(), ml)
+        return page
     }
 
     private fun mediaCard(): View {
         val card = LinearLayout(this)
         card.orientation = LinearLayout.VERTICAL
         card.background = bg(0x38000000, 20)
-        card.setPadding(dp(12), dp(12), dp(12), dp(12))
+        card.setPadding(dp(10), dp(10), dp(10), dp(10))
         allowTv = tv("Payagan ang song info (Notification access)", 13f, DARK)
         allowTv.gravity = Gravity.CENTER
         allowTv.setPadding(dp(10), dp(10), dp(10), dp(10))
@@ -694,7 +741,7 @@ class MainActivity : Activity() {
         artIv.scaleType = ImageView.ScaleType.CENTER_CROP
         artIv.background = bg(0x22FFFFFF, 14)
         artIv.clipToOutline = true
-        top.addView(artIv, lp(dp(84), dp(84)))
+        top.addView(artIv, lp(dp(72), dp(72)))
         val info = LinearLayout(this)
         info.orientation = LinearLayout.VERTICAL
         info.setPadding(dp(12), 0, 0, 0)
@@ -1026,6 +1073,7 @@ class MainActivity : Activity() {
             has("\\bauto\\b") -> { setAuto(true); "Auto mode ON. Babantayan ko ang tunog at aayusin kapag may putik, init, o boomy na bass." }
             has("manual") -> { setAuto(false); "Manual mode na. Ikaw na ang hahawak ng bands." }
             has("analy|report|check|kumusta ang tunog|ayos ba|ano.*tunog") -> report()
+            has("surround|3d|spacious|malawak|lawak") -> act { kSur.set(kSur.v + if (dn) -0.25f else 0.3f); if (dn) "Binawasan ko ang Surround." else "Dinagdagan ko ang Surround. Mas gumagana ito sa headphones." }
             has("bass") -> act { kB.set(kB.v + if (dn) -0.2f else 0.2f); if (dn) "Binawasan ko ang Bass Booster." else "Dinagdagan ko ang Bass Booster. Kapag umuugong na, sabihin mo lang." }
             has("putik|muddy|mud|malabo|bugbog|ugong") -> act { bump(150.0, 500.0, -4f); "Binawasan ko ang 150–500 Hz para mawala ang putik." }
             has("init|harsh|matalim|sharp|sibilan|masakit|sakit.*tenga") -> act { bump(2500.0, 8000.0, -4f); "Binawasan ko ang 2.5–8 kHz para hindi na masakit sa tenga." }
