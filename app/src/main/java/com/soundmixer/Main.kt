@@ -303,6 +303,7 @@ class KnobView(c: Context, private val def: Float, private val fmt: (Float) -> S
     private val d = c.resources.displayMetrics.density
     private val p = Paint(Paint.ANTI_ALIAS_FLAG)
     private val oval = RectF()
+    private var dv = def
     private var x0 = 0f
     private var y0 = 0f
     private var v0 = 0f
@@ -318,6 +319,7 @@ class KnobView(c: Context, private val def: Float, private val fmt: (Float) -> S
     }
 
     override fun onDraw(cv: Canvas) {
+        if (abs(v - dv) > 0.002f) { dv += (v - dv) * 0.35f; postInvalidateOnAnimation() } else dv = v
         val cx = width / 2f
         val cy = height / 2f
         val r = width / 2f - 8 * d
@@ -328,11 +330,11 @@ class KnobView(c: Context, private val def: Float, private val fmt: (Float) -> S
         p.color = 0x22FFFFFF
         cv.drawArc(oval, 135f, 270f, false, p)
         p.color = GOLD
-        cv.drawArc(oval, 135f, 270f * v, false, p)
+        cv.drawArc(oval, 135f, 270f * dv, false, p)
         p.style = Paint.Style.FILL
         p.color = 0xFF1B1930.toInt()
         cv.drawCircle(cx, cy, r * 0.78f, p)
-        val a = Math.toRadians((135 + 270 * v).toDouble())
+        val a = Math.toRadians((135 + 270 * dv).toDouble())
         p.style = Paint.Style.STROKE
         p.strokeWidth = 4 * d
         p.color = GOLD
@@ -391,6 +393,35 @@ class SpectrumView(c: Context) : View(c) {
     }
 }
 
+class AuroraView(c: Context) : View(c) {
+    private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val cols = intArrayOf(0xFF8B7BFF.toInt(), 0xFF5FD4FF.toInt(), 0xFFFF6FAE.toInt(), 0xFF5BE3A5.toInt(), 0xFFF0C879.toInt())
+    private var shaders: Array<RadialGradient>? = null
+    private val m = Matrix()
+
+    override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
+        val r = max(w, h) * 0.55f
+        shaders = Array(cols.size) { RadialGradient(0f, 0f, r, cols[it], cols[it] and 0x00FFFFFF, Shader.TileMode.CLAMP) }
+    }
+
+    override fun onDraw(cv: Canvas) {
+        val sh = shaders ?: return
+        val t = SystemClock.uptimeMillis() / 1000.0
+        val w = width.toFloat()
+        val h = height.toFloat()
+        for (i in sh.indices) {
+            val a = t * (0.05 + i * 0.013) + i * 1.7
+            val x = w * (0.5 + 0.45 * sin(a))
+            val y = h * (0.5 + 0.45 * cos(a * 0.8 + i))
+            m.setTranslate(x.toFloat(), y.toFloat())
+            sh[i].setLocalMatrix(m)
+            p.shader = sh[i]
+            p.alpha = (255 * (0.30 + 0.22 * sin(t * 0.07 * (i + 1) + i * 2.1))).toInt()
+            cv.drawPaint(p)
+        }
+    }
+}
+
 class EqView(c: Context, private val onUser: () -> Unit) : View(c) {
     private val d = c.resources.displayMetrics.density
     private val p = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -408,7 +439,7 @@ class EqView(c: Context, private val onUser: () -> Unit) : View(c) {
         var anim = false
         for (i in 0 until 32) {
             val dd = Engine.bands[i] - shown[i]
-            if (act >= 0 || abs(dd) <= 0.02f) shown[i] = Engine.bands[i] else { shown[i] += dd * 0.3f; anim = true }
+            if (abs(dd) <= 0.02f) shown[i] = Engine.bands[i] else { shown[i] += dd * 0.35f; anim = true }
         }
         if (anim) postInvalidateOnAnimation()
         val colW = width / 16f
@@ -447,8 +478,8 @@ class EqView(c: Context, private val onUser: () -> Unit) : View(c) {
         val row = act / 16
         val y0 = top(row)
         val y1 = bot(row)
-        val nv = (((12 - (y - y0) / (y1 - y0) * 24f) * 2).roundToInt() / 2f).coerceIn(-12f, 12f)
-        if (nv != Engine.bands[act]) { Engine.bands[act] = nv; Engine.requestApply(); invalidate() }
+        val nv = (12 - (y - y0) / (y1 - y0) * 24f).coerceIn(-12f, 12f)
+        if (abs(nv - Engine.bands[act]) > 0.05f) { Engine.bands[act] = nv; Engine.requestApply(); invalidate() }
     }
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
@@ -486,6 +517,10 @@ class MainActivity : Activity() {
     private lateinit var logSv: ScrollView
     private var tab = 0
     private lateinit var bgIv: ImageView
+    private lateinit var aurora: AuroraView
+    private var standby = true
+    private var hasArt = false
+    private var lastA = 0L
     private var ctl: MediaController? = null
     private var lastPoll = 0L
     private var artKey = ""
@@ -501,7 +536,8 @@ class MainActivity : Activity() {
     private val loop = object : Runnable {
         override fun run() {
             val note = if (Engine.visOk) Engine.note else "Spectrum and Auto need the Record audio permission and a playing song."
-            if (tab == 0) { setT(st, "Players connected: " + Engine.count() + "\n" + note); updateMedia() }
+            if (tab == 0) setT(st, "Players connected: " + Engine.count() + "\n" + note)
+            updateMedia()
             if (tab == 1) { setT(eqSt, if (Engine.auto) "Auto: " + note else "Manual: drag the bands."); if (Engine.auto) eqv.invalidate() }
             if (tab == 2) setT(an, note)
             ui.postDelayed(this, 250)
@@ -512,6 +548,7 @@ class MainActivity : Activity() {
     private val frameCb = object : Choreographer.FrameCallback {
         override fun doFrame(t: Long) {
             if (tab == 0 && t - lastT > 30_000_000L) { lastT = t; spec.invalidate() }
+            if (aurora.visibility == View.VISIBLE && t - lastA > 40_000_000L) { lastA = t; aurora.invalidate() }
             Choreographer.getInstance().postFrameCallback(this)
         }
     }
@@ -579,10 +616,12 @@ class MainActivity : Activity() {
         stack.setBackgroundColor(BG)
         bgIv = ImageView(this)
         bgIv.scaleType = ImageView.ScaleType.CENTER_CROP
-        bgIv.alpha = 0.55f
+        bgIv.alpha = 0f
+        aurora = AuroraView(this)
+        stack.addView(aurora, FrameLayout.LayoutParams(-1, -1))
         stack.addView(bgIv, FrameLayout.LayoutParams(-1, -1))
         val dim = View(this)
-        dim.setBackgroundColor(0x99070810.toInt())
+        dim.setBackgroundColor(0x59070810.toInt())
         stack.addView(dim, FrameLayout.LayoutParams(-1, -1))
         stack.addView(root, FrameLayout.LayoutParams(-1, -1))
         setContentView(stack)
@@ -608,7 +647,7 @@ class MainActivity : Activity() {
         st.setPadding(0, dp(4), 0, dp(12))
         c.addView(st)
         spec = SpectrumView(this)
-        spec.background = bg(0x14FFFFFF, 20)
+        spec.background = bg(0x38000000, 20)
         c.addView(spec, lp(-1, dp(150)))
         kB = KnobView(this, 0f, { "${(it * 100).roundToInt()}%" }) { Engine.bass = it; Engine.requestApply() }
         kV = KnobView(this, 0.5f, { "${((it - 0.5f) * 24).roundToInt()} dB" }) { Engine.gainDb = (it - 0.5f) * 24f; Engine.requestApply() }
@@ -638,7 +677,7 @@ class MainActivity : Activity() {
     private fun mediaCard(): View {
         val card = LinearLayout(this)
         card.orientation = LinearLayout.VERTICAL
-        card.background = bg(0x14FFFFFF, 20)
+        card.background = bg(0x38000000, 20)
         card.setPadding(dp(12), dp(12), dp(12), dp(12))
         allowTv = tv("Payagan ang song info (Notification access)", 13f, DARK)
         allowTv.gravity = Gravity.CENTER
@@ -707,10 +746,19 @@ class MainActivity : Activity() {
 
     private fun setBg(b: Bitmap?) {
         try {
-            if (b == null) { bgIv.setImageDrawable(null); return }
+            if (b == null) { hasArt = false; bgIv.setImageDrawable(null); return }
             bgIv.setImageBitmap(Bitmap.createScaledBitmap(b, 48, 48, true))
+            hasArt = true
             if (Build.VERSION.SDK_INT >= 31) bgIv.setRenderEffect(RenderEffect.createBlurEffect(40f, 40f, Shader.TileMode.CLAMP))
         } catch (e: Throwable) {}
+    }
+
+    private fun setStandby(b: Boolean) {
+        if (b == standby) return
+        standby = b
+        aurora.visibility = View.VISIBLE
+        aurora.animate().alpha(if (b) 1f else 0f).setDuration(1000).withEndAction { if (!standby) aurora.visibility = View.INVISIBLE }.start()
+        bgIv.animate().alpha(if (b) 0f else 0.9f).setDuration(1000).start()
     }
 
     private fun fmtT(ms: Long): String {
@@ -741,6 +789,7 @@ class MainActivity : Activity() {
             setT(timeTv, "0:00 / 0:00")
             setT(playTv, "▶")
             if (artKey != "") { artIv.setImageDrawable(null); setBg(null); artKey = "" }
+            setStandby(true)
             return
         }
         val md = c.metadata
@@ -751,6 +800,7 @@ class MainActivity : Activity() {
         val dur = md?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: 0L
         var pos = ps?.position ?: 0L
         val playing = ps != null && ps.state == PlaybackState.STATE_PLAYING
+        setStandby(!(playing && hasArt))
         if (ps != null && playing) pos += ((SystemClock.elapsedRealtime() - ps.lastPositionUpdateTime) * ps.playbackSpeed).toLong()
         pos = pos.coerceIn(0L, if (dur > 0) dur else Long.MAX_VALUE)
         setT(playTv, if (playing) "❚❚" else "▶")
@@ -799,7 +849,7 @@ class MainActivity : Activity() {
         eqSt.setPadding(dp(4), dp(8), 0, dp(8))
         c.addView(eqSt)
         eqv = EqView(this) { if (Engine.auto) setAuto(false) }
-        eqv.background = bg(0x14FFFFFF, 20)
+        eqv.background = bg(0x38000000, 20)
         c.addView(eqv, lp(-1, 0, 1f))
         val rs = tv("Reset mixer", 15f, TX)
         rs.gravity = Gravity.CENTER
@@ -875,7 +925,7 @@ class MainActivity : Activity() {
         val il = lp(-1, -2)
         il.topMargin = dp(8)
         c.addView(inp, il)
-        say("Kumusta! Ako ang mix assistant mo. Sabihin mo lang kung ano ang gusto mong marinig, at ako na ang gagalaw ng mixer.", false)
+        say("Uy, kumusta! Ako ang mix assistant mo. Pwede mo akong kausapin nang casual, halimbawa “ang sakit sa tenga” o “gawin mong chill”, at ako na ang gagalaw ng mixer.", false)
         return c
     }
 
@@ -909,24 +959,85 @@ class MainActivity : Activity() {
         return sb.toString()
     }
 
+    private var lastDo: (() -> String)? = null
+    private var hasSnap = false
+    private var snapBass = 0f
+    private var snapGain = 0.5f
+    private val snapB = FloatArray(32)
+    private val rnd = java.util.Random()
+    private fun pick(vararg o: String): String = o[rnd.nextInt(o.size)]
+
+    private fun snapshot() {
+        for (i in 0 until 32) snapB[i] = Engine.bands[i]
+        snapBass = kB.v; snapGain = kV.v; hasSnap = true
+    }
+
+    private fun restore() {
+        for (i in 0 until 32) Engine.bands[i] = snapB[i]
+        kB.set(snapBass); kV.set(snapGain)
+        Engine.requestApply(); eqv.invalidate()
+    }
+
     private fun ask(q: String) {
         say(q, true)
-        val s = q.lowercase()
-        val dn = Regex("baba|bawas|less|reduce|tone|hina|lower|ibaba").containsMatchIn(s)
+        val s = q.lowercase().trim()
         fun has(r: String) = Regex(r).containsMatchIn(s)
+        val dn = has("baba|bawas|less|reduce|tone down|hina|lower|ibaba|konti na|onti na")
+        fun act(change: () -> String): String {
+            setAuto(false); snapshot(); lastDo = change
+            return change()
+        }
+        val tc = ctl?.transportControls
+        val noCtl = "Hindi ko makontrol ang player ngayon. I-on muna ang song info sa Mixer tab."
         val r: String = when {
-            has("reset|flat|ibalik") -> { setAuto(false); Engine.reset(); kB.set(0f); kV.set(0.5f); "Na-reset ko na ang lahat: flat ang 32 bands, 0% bass, 0 dB gain." }
+            has("^(hi|hello|hey|uy|hoy|kumusta|kamusta|musta|good (morning|evening|afternoon)|magandang)") ->
+                pick("Uy! Ano ang pakikinggan natin ngayon?", "Hello! Handa na ang mixer. Ano ang tugtog mo?", "Hey, kumusta! Sabihin mo lang kung may gusto kang baguhin sa tunog.")
+            has("salamat|thanks|thank you|tenkyu|\\bty\\b") ->
+                pick("Walang anuman! Sabihin mo lang kung may gusto ka pang baguhin.", "Sige lang, enjoy ang tugtog!", "Anytime! Nandito lang ako.")
+            has("sino ka|ano ka|who are you|pangalan mo") ->
+                "Ako ang mix assistant ng Sound Mixer. Ako ang gumagalaw ng EQ, bass at volume para sa iyo. Hindi ako totoong AI model na nasa internet, pero marunong akong makipag-kwentuhan tungkol sa tunog."
+            has("ano.*(kaya|pwede) mo|help|tulong|paano gamitin") ->
+                "Kaya kong ayusin ang bass, vocals, init sa tenga, at putik. Kaya ko ring mag-next, pause, at i-analyze ang tunog. Subukan mo: “ang sakit sa tenga”, “linawin ang boses”, “taasan ang bass”, o “gawin mong party”."
+            has("joke|biro|patawa") ->
+                pick("Bakit hindi nagkita ang bass at treble? Kasi lagi silang nasa magkabilang dulo ng EQ!", "Ano ang paboritong pagkain ng speaker? Bass-ta!", "Bakit kinakabahan ang mic? Kasi lagi siyang pinapa-check, check, one two.")
+            has("ano.*(tumutugtog|pinapatugtog|nagpe-play|kanta|tugtog)|what.*playing") -> {
+                val md = ctl?.metadata
+                val ti = md?.getString(MediaMetadata.METADATA_KEY_TITLE)
+                if (ti == null) "Wala akong nakikitang tumutugtog. Baka kailangan pang i-on ang song info sa Mixer tab."
+                else "Ngayon: " + ti + (md.getString(MediaMetadata.METADATA_KEY_ARTIST)?.let { " – " + it } ?: "")
+            }
+            has("undo|ibalik|balik mo|bawiin|bawi ") ->
+                if (hasSnap) { restore(); "Ibinalik ko na sa dati." } else "Wala pa akong nababago, kaya wala pang maibabalik."
+            has("^(ulit|again|mas pa|pa more|more|konti pa|dagdagan pa)") ->
+                lastDo?.let { it() } ?: "Wala pa akong nagagawang pagbabago. Sabihin mo muna kung ano ang gusto mo."
+            has("\\b(next|skip)\\b|susunod") -> if (tc == null) noCtl else { tc.skipToNext(); "Sige, susunod na kanta." }
+            has("\\b(prev|previous)\\b|nakaraan|dating kanta") -> if (tc == null) noCtl else { tc.skipToPrevious(); "Balik sa nakaraang kanta." }
+            has("\\bpause\\b|tigil|hinto|\\bstop\\b|patayin") -> if (tc == null) noCtl else { tc.pause(); "Naka-pause na." }
+            has("\\bplay\\b|ituloy|simulan|patugtugin") -> if (tc == null) noCtl else { tc.play(); "Tuloy ang tugtog!" }
+            has("pagod|stress|lungkot|malungkot|antok|badtrip|bad trip|\\bsad\\b|chill|relax") ->
+                act { bump(2500.0, 12000.0, -2f); bump(60.0, 200.0, 1.5f); "Medyo mabigat ang araw, ano? Ginawa kong mas malambot at mainit ang tunog para mas relax." }
+            has("masaya|happy|party|gala|sayaw|gym|workout") ->
+                act { kB.set(0.5f); bump(6000.0, 20000.0, 2f); "Game! Dinagdagan ko ang bass at liwanag ng tunog para mas masigla." }
+            has("ganda|galing|ayos na|ok na|okay na|perfect|sarap|panalo|solid") ->
+                pick("Ayos! Masaya ako na swak na sa tenga mo.", "Nice! Sabihin mo lang kung gusto mo pang i-tweak.", "Solid! Enjoy ang tugtog.")
+            has("pangit|panget|di maganda|hindi maganda|sira|basag") ->
+                "Sorry, ayusin natin. Mas gusto mo ba ng mas malinaw na boses, mas malakas na bass, o i-on ko ang Auto?"
+            has("reset|flat|zero") -> { setAuto(false); Engine.reset(); kB.set(0f); kV.set(0.5f); "Na-reset ko na ang lahat: flat ang 32 bands, 0% bass, 0 dB gain." }
             has("\\bauto\\b") -> { setAuto(true); "Auto mode ON. Babantayan ko ang tunog at aayusin kapag may putik, init, o boomy na bass." }
             has("manual") -> { setAuto(false); "Manual mode na. Ikaw na ang hahawak ng bands." }
-            has("analy|report|check|kumusta|ayos ba|ano.*tunog") -> report()
-            has("bass") -> { setAuto(false); kB.set(kB.v + if (dn) -0.2f else 0.2f); if (dn) "Binawasan ko ang Bass Booster." else "Dinagdagan ko ang Bass Booster. Kapag umuugong na, bawasan natin." }
-            has("putik|muddy|mud|malabo|bugbog|ugong") -> { setAuto(false); bump(150.0, 500.0, -4f); "Binawasan ko ang 150–500 Hz para mawala ang putik." }
-            has("init|harsh|matalim|sharp|sibilan|masakit") -> { setAuto(false); bump(2500.0, 8000.0, -4f); "Binawasan ko ang 2.5–8 kHz para hindi na masakit sa tenga." }
-            has("vocal|boses|vox|malinaw|clear|linaw") -> { setAuto(false); bump(200.0, 500.0, -2f); bump(1500.0, 4500.0, 3f); "Nilinis ko ang low-mids at itinaas ang 1.5–4.5 kHz para lumabas ang boses." }
-            has("treble|bright|high|liwanag|crisp") -> { setAuto(false); bump(6000.0, 20000.0, if (dn) -3f else 3f); if (dn) "Binawasan ko ang treble." else "Itinaas ko ang treble para mas maliwanag." }
-            has("loud|lakas|volume|louder|hina|quiet") -> { kV.set(kV.v + if (dn) -0.1f else 0.1f); if (dn) "Binabaan ko ang Volume Gain." else "Itinaas ko ang Volume Gain." }
-            else -> "Subukan: “linawin ang vocals”, “alisin ang putik”, “taasan ang bass”, “bawasan ang init”, “analyze”, o “auto”."
+            has("analy|report|check|kumusta ang tunog|ayos ba|ano.*tunog") -> report()
+            has("bass") -> act { kB.set(kB.v + if (dn) -0.2f else 0.2f); if (dn) "Binawasan ko ang Bass Booster." else "Dinagdagan ko ang Bass Booster. Kapag umuugong na, sabihin mo lang." }
+            has("putik|muddy|mud|malabo|bugbog|ugong") -> act { bump(150.0, 500.0, -4f); "Binawasan ko ang 150–500 Hz para mawala ang putik." }
+            has("init|harsh|matalim|sharp|sibilan|masakit|sakit.*tenga") -> act { bump(2500.0, 8000.0, -4f); "Binawasan ko ang 2.5–8 kHz para hindi na masakit sa tenga." }
+            has("vocal|boses|vox|malinaw|clear|linaw") -> act { bump(200.0, 500.0, -2f); bump(1500.0, 4500.0, 3f); "Nilinis ko ang low-mids at itinaas ang 1.5–4.5 kHz para lumabas ang boses." }
+            has("treble|bright|high|liwanag|crisp") -> act { bump(6000.0, 20000.0, if (dn) -3f else 3f); if (dn) "Binawasan ko ang treble." else "Itinaas ko ang treble para mas maliwanag." }
+            has("loud|lakas|volume|louder|hina|quiet") -> act { kV.set(kV.v + if (dn) -0.1f else 0.1f); if (dn) "Binabaan ko ang Volume Gain." else "Itinaas ko ang Volume Gain." }
+            else -> pick(
+                "Hehe, hindi ko sigurado ang ibig mong sabihin. Sabihin mo kung ano ang naririnig mo: masakit sa tenga, mahina ang boses, o may putik?",
+                "Medyo nawala ako doon. Subukan mo: “linawin ang boses”, “taasan ang bass”, o “gawin mong chill”.",
+                "Di ko pa gets, pero kaya kong ayusin ang tunog. Ano ang gusto mong marinig?"
+            )
         }
-        say(r, false)
+        ui.postDelayed({ say(r, false) }, 350)
     }
 }
