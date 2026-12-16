@@ -3,6 +3,7 @@ package com.soundmixer
 import android.Manifest
 import android.app.*
 import android.content.*
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.*
 import android.graphics.drawable.GradientDrawable
@@ -47,6 +48,9 @@ object Engine {
     var auto = false
     @Volatile var silent = true
     @Volatile var visOk = false
+    @Volatile var visErr = ""
+    @Volatile var lastFft = 0L
+    @Volatile var preferGlobal = false
     @Volatile var note: String = "Waiting for sound…"
     var onChange: (() -> Unit)? = null
 
@@ -170,7 +174,7 @@ object Engine {
     }
 
     fun attach() {
-        val id = synchronized(lock) { sessions.keys.filter { it != 0 }.maxOrNull() ?: 0 }
+        val id = if (preferGlobal) 0 else synchronized(lock) { sessions.keys.filter { it != 0 }.maxOrNull() ?: 0 }
         synchronized(visLock) {
             try { vis?.release() } catch (e: Throwable) {}
             vis = null
@@ -188,14 +192,19 @@ object Engine {
                 v.setEnabled(true)
                 vis = v
                 visOk = true
-            } catch (e: Throwable) { vis = null }
+                visErr = ""
+            } catch (e: Throwable) {
+                vis = null
+                visErr = e.javaClass.simpleName + ": " + (e.message ?: "")
+            }
         }
     }
 
     private fun onFft(fft: ByteArray, sr: Int) {
+        lastFft = SystemClock.uptimeMillis()
         val n = fft.size
         val half = n / 2
-        val hz = sr / 1000.0 / n
+        val hz = (if (sr > 0) sr / 1000.0 else 44100.0) / n
         if (hz <= 0.0) return
         val db = FloatArray(32)
         for (i in 0 until 32) {
@@ -416,18 +425,21 @@ class SpectrumView(c: Context) : View(c) {
 
 class AuroraView(c: Context) : View(c) {
     private val p = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val cols = intArrayOf(0xFF8B7BFF.toInt(), 0xFF5FD4FF.toInt(), 0xFFFF6FAE.toInt(), 0xFF5BE3A5.toInt(), 0xFFF0C879.toInt())
+    private val cols = intArrayOf(0xFFFFB3D9.toInt(), 0xFF9BEAFF.toInt(), 0xFFA8F0C6.toInt(), 0xFFFFE29A.toInt(), 0xFFD4B8FF.toInt())
     private var shaders: Array<RadialGradient>? = null
     private val m = Matrix()
+    private val hsv = floatArrayOf(230f, 0.5f, 0.95f)
 
     override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
-        val r = max(w, h) * 0.55f
+        val r = max(w, h) * 0.6f
         shaders = Array(cols.size) { RadialGradient(0f, 0f, r, cols[it], cols[it] and 0x00FFFFFF, Shader.TileMode.CLAMP) }
     }
 
     override fun onDraw(cv: Canvas) {
         val sh = shaders ?: return
         val t = SystemClock.uptimeMillis() / 1000.0
+        hsv[0] = (220 + 70 * sin(t * 0.05)).toFloat()
+        cv.drawColor(Color.HSVToColor(hsv))
         val w = width.toFloat()
         val h = height.toFloat()
         for (i in sh.indices) {
@@ -437,7 +449,7 @@ class AuroraView(c: Context) : View(c) {
             m.setTranslate(x.toFloat(), y.toFloat())
             sh[i].setLocalMatrix(m)
             p.shader = sh[i]
-            p.alpha = (255 * (0.30 + 0.22 * sin(t * 0.07 * (i + 1) + i * 2.1))).toInt()
+            p.alpha = (255 * (0.65 + 0.3 * sin(t * 0.07 * (i + 1) + i * 2.1))).toInt()
             cv.drawPaint(p)
         }
     }
@@ -529,6 +541,8 @@ class MainActivity : Activity() {
     private lateinit var eqv: EqView
     private lateinit var kB: KnobView
     private lateinit var kV: KnobView
+    private lateinit var permTv: TextView
+    private var lastAtt = 0L
     private lateinit var kVol: KnobView
     private lateinit var kSur: KnobView
     private var lastVol = -1
@@ -543,6 +557,7 @@ class MainActivity : Activity() {
     private var tab = 0
     private lateinit var bgIv: ImageView
     private lateinit var aurora: AuroraView
+    private lateinit var dimV: View
     private var standby = true
     private var hasArt = false
     private var lastA = 0L
@@ -560,7 +575,19 @@ class MainActivity : Activity() {
 
     private val loop = object : Runnable {
         override fun run() {
-            val note = if (Engine.visOk) Engine.note else "Spectrum and Auto need the Record audio permission and a playing song."
+            val granted = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+            val nowT = SystemClock.uptimeMillis()
+            val playingNow = ctl?.playbackState?.state == PlaybackState.STATE_PLAYING
+            if (granted && nowT - lastAtt > 2500 && (!Engine.visOk || (playingNow && nowT - Engine.lastFft > 4000))) {
+                lastAtt = nowT
+                if (Engine.visOk) Engine.preferGlobal = !Engine.preferGlobal
+                Engine.attach()
+            }
+            permTv.visibility = if (granted) View.GONE else View.VISIBLE
+            val note = if (!granted) "Hindi gagana ang spectrum at Auto kung walang Record audio permission."
+                else if (!Engine.visOk) "Spectrum error: " + Engine.visErr
+                else if (playingNow && nowT - Engine.lastFft > 4000) "Naghihintay ng data mula sa Android…"
+                else Engine.note
             if (tab == 0) setT(st, "Players connected: " + Engine.count() + "\n" + note)
             updateMedia()
             if (tab == 1) { setT(eqSt, if (Engine.auto) "Auto: " + note else "Manual: drag the bands."); if (Engine.auto) eqv.invalidate() }
@@ -589,6 +616,7 @@ class MainActivity : Activity() {
     private fun tv(t: String, sz: Float, col: Int): TextView {
         val v = TextView(this)
         v.text = t; v.textSize = sz; v.setTextColor(col)
+        if (col != DARK) v.setShadowLayer(3 * d, 0f, 1f * d, 0x66000000)
         return v
     }
     private fun bg(col: Int, r: Int): GradientDrawable {
@@ -614,6 +642,8 @@ class MainActivity : Activity() {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         Engine.attach()
+        if (requestCode == 2 && grantResults.isNotEmpty() && grantResults[0] != PackageManager.PERMISSION_GRANTED)
+            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + packageName)))
     }
 
     override fun onDestroy() {
@@ -650,9 +680,10 @@ class MainActivity : Activity() {
         aurora = AuroraView(this)
         stack.addView(aurora, FrameLayout.LayoutParams(-1, -1))
         stack.addView(bgIv, FrameLayout.LayoutParams(-1, -1))
-        val dim = View(this)
-        dim.setBackgroundColor(0x59070810.toInt())
-        stack.addView(dim, FrameLayout.LayoutParams(-1, -1))
+        dimV = View(this)
+        dimV.setBackgroundColor(0x59070810.toInt())
+        dimV.alpha = 0f
+        stack.addView(dimV, FrameLayout.LayoutParams(-1, -1))
         stack.addView(root, FrameLayout.LayoutParams(-1, -1))
         setContentView(stack)
         show(0)
@@ -676,6 +707,15 @@ class MainActivity : Activity() {
         st = tv("", 12f, MUTED)
         st.setPadding(0, dp(2), 0, dp(8))
         c.addView(st)
+        permTv = tv("Payagan ang Record audio para gumana ang spectrum", 13f, DARK)
+        permTv.gravity = Gravity.CENTER
+        permTv.setPadding(dp(10), dp(10), dp(10), dp(10))
+        permTv.background = bg(GOLD, 12)
+        permTv.visibility = View.GONE
+        permTv.setOnClickListener { requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 2) }
+        val pl = lp(-1, -2)
+        pl.bottomMargin = dp(8)
+        c.addView(permTv, pl)
         spec = SpectrumView(this)
         spec.background = bg(0x38000000, 20)
         c.addView(spec, lp(-1, dp(110)))
@@ -806,6 +846,7 @@ class MainActivity : Activity() {
         aurora.visibility = View.VISIBLE
         aurora.animate().alpha(if (b) 1f else 0f).setDuration(1000).withEndAction { if (!standby) aurora.visibility = View.INVISIBLE }.start()
         bgIv.animate().alpha(if (b) 0f else 0.9f).setDuration(1000).start()
+        dimV.animate().alpha(if (b) 0f else 1f).setDuration(1000).start()
     }
 
     private fun fmtT(ms: Long): String {
