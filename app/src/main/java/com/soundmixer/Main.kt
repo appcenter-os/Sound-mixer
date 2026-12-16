@@ -320,9 +320,18 @@ object Engine {
     }
 }
 
+class PeerInfo(val id: String, var name: String, var ip: InetAddress, var role: Char) {
+    @Volatile var seen = 0L
+    @Volatile var owd = 0L
+}
+
 object PairLink {
     private const val PORT = 47474
     @Volatile var on = false
+    @Volatile var role = 'C'
+    val nearby = java.util.concurrent.ConcurrentHashMap<String, PeerInfo>()
+    val members = java.util.concurrent.ConcurrentHashMap<String, PeerInfo>()
+    val pending = java.util.concurrent.ConcurrentLinkedQueue<PeerInfo>()
     private val myId = java.util.UUID.randomUUID().toString().substring(0, 8)
     private val myName: String = Build.MODEL ?: "Phone"
     private var ctx: Context? = null
@@ -330,70 +339,112 @@ object PairLink {
     private var mlock: WifiManager.MulticastLock? = null
     private val ht = HandlerThread("pair").also { it.start() }
     private val h = Handler(ht.looper)
-    @Volatile private var peerId: String? = null
-    @Volatile private var peerIp: InetAddress? = null
-    @Volatile private var peerName = ""
-    @Volatile private var lastSeen = 0L
-    @Volatile private var owd = 0L
-    @Volatile private var suppressUntil = 0L
-    @Volatile private var leader = false
+    @Volatile private var gen = 0
     @Volatile private var warn = ""
     @Volatile private var warnUntil = 0L
+    @Volatile private var forceNext = false
     private var lastPlaying = false
     private var lastTitle = ""
     private var lastPos = 0L
     private var lastPosT = 0L
     private var lastCorr = 0L
+    private var lastSwitch = 0L
     private var pendTitle = ""
     private var pendPos = 0L
     private var pendAt = 0L
+    private var pendPlay = false
     private var tick = 0
 
     fun statusText(): String {
         if (!on) return "Pair mode: OFF"
         val now = SystemClock.uptimeMillis()
         if (warn.isNotEmpty() && now < warnUntil) return warn
-        if (peerId == null) return "Pair: naghahanap ng kapares sa WiFi…"
-        return "Pair: nakakonekta kay " + peerName + " • delay ~" + owd + " ms" + (if (leader) " • ikaw ang nagdidikta" else "")
+        if (role == 'H') return "Host • " + members.size + " ang nakakonekta"
+        val m = members.values.firstOrNull() ?: return "Connector • pumili ng host sa Pair window"
+        return "Sumusunod kay " + m.name + " • delay ~" + m.owd + " ms"
     }
 
     private fun say(m: String, ms: Long = 5000) { warn = m; warnUntil = SystemClock.uptimeMillis() + ms }
-    private fun sx(t: String) = t.replace("|", "/")
+    private fun sx(t: String): String = t.replace("|", "/").take(80)
 
-    fun start(c: Context) {
-        if (on) return
+    fun start(c: Context, r: Char) {
         ctx = c.applicationContext
-        try {
-            val wm = ctx!!.getSystemService(Context.WIFI_SERVICE) as WifiManager
-            mlock = wm.createMulticastLock("smx")
-            mlock?.setReferenceCounted(false)
-            mlock?.acquire()
-        } catch (e: Throwable) {}
-        try {
-            val s = DatagramSocket(null)
-            s.reuseAddress = true
-            s.broadcast = true
-            s.bind(InetSocketAddress(PORT))
-            sock = s
-        } catch (e: Throwable) {
-            say("Hindi ma-open ang network: " + (e.message ?: ""), 8000)
-            return
-        }
+        if (on && role == r) return
+        if (on) stop()
+        role = r
         on = true
-        peerId = null
-        peerIp = null
-        tick = 0
-        Thread { recvLoop() }.start()
-        h.post(loopTask)
+        nearby.clear(); members.clear(); pending.clear()
+        h.post {
+            try {
+                val wm = ctx!!.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                mlock = wm.createMulticastLock("smx")
+                mlock?.setReferenceCounted(false)
+                mlock?.acquire()
+            } catch (e: Throwable) {}
+            try {
+                val s = DatagramSocket(null)
+                s.reuseAddress = true
+                s.broadcast = true
+                s.bind(InetSocketAddress(PORT))
+                sock = s
+                gen++
+                val g = gen
+                tick = 0
+                Thread { recvLoop(g) }.start()
+                loop(g)
+            } catch (e: Throwable) {
+                on = false
+                say("Hindi ma-open ang network: " + (e.message ?: ""), 8000)
+            }
+        }
     }
 
     fun stop() {
         on = false
-        try { sock?.close() } catch (e: Throwable) {}
-        sock = null
-        peerId = null
-        peerIp = null
-        try { mlock?.release() } catch (e: Throwable) {}
+        val ms = members.values.toList()
+        members.clear(); nearby.clear(); pending.clear()
+        h.post {
+            for (m in ms) {
+                try {
+                    val b = ("SMX|BYE|" + myId).toByteArray()
+                    sock?.send(DatagramPacket(b, b.size, m.ip, PORT))
+                } catch (e: Throwable) {}
+            }
+            try { sock?.close() } catch (e: Throwable) {}
+            sock = null
+            try { mlock?.release() } catch (e: Throwable) {}
+        }
+    }
+
+    fun request(pi: PeerInfo) {
+        send("SMX|REQ|" + myId + "|" + sx(myName) + "|" + role, pi.ip)
+        say("Naghihintay ng sagot ni " + pi.name + "…", 8000)
+    }
+
+    fun accept(pi: PeerInfo) {
+        pending.remove(pi)
+        addMember(pi)
+        send("SMX|ACC|" + myId + "|" + sx(myName) + "|" + role, pi.ip)
+    }
+
+    fun decline(pi: PeerInfo) {
+        pending.remove(pi)
+        send("SMX|DEC|" + myId, pi.ip)
+    }
+
+    fun disconnect(id: String) {
+        val m = members.remove(id)
+        if (m != null) send("SMX|BYE|" + myId, m.ip)
+    }
+
+    private fun addMember(pi: PeerInfo) {
+        pi.seen = SystemClock.uptimeMillis()
+        if (role == 'C') members.clear()
+        members[pi.id] = pi
+        forceNext = true
+        lastTitle = ""
+        send("SMX|PING|" + myId + "|" + System.nanoTime(), pi.ip)
+        say("Nakakonekta kay " + pi.name, 4000)
     }
 
     private fun bcast(): InetAddress {
@@ -409,41 +460,31 @@ object PairLink {
     }
 
     private fun send(msg: String, to: InetAddress?) {
-        val s = sock ?: return
         val ip = to ?: return
         h.post {
             try {
-                val b = msg.toByteArray()
-                s.send(DatagramPacket(b, b.size, ip, PORT))
+                val s = sock
+                if (s != null) {
+                    val b = msg.toByteArray()
+                    s.send(DatagramPacket(b, b.size, ip, PORT))
+                }
             } catch (e: Throwable) {}
         }
     }
 
-    private fun recvLoop() {
+    private fun recvLoop(g: Int) {
         val buf = ByteArray(1500)
-        while (on) {
+        while (on && g == gen) {
             try {
                 val s = sock ?: break
                 val pk = DatagramPacket(buf, buf.size)
                 s.receive(pk)
                 handle(String(pk.data, 0, pk.length), pk.address)
             } catch (e: Throwable) {
-                if (!on) break
+                if (!on || g != gen) break
                 try { Thread.sleep(50) } catch (x: Throwable) {}
             }
         }
-    }
-
-    private fun setPeer(id: String, name: String, ip: InetAddress) {
-        peerId = id
-        peerName = name
-        peerIp = ip
-        lastSeen = SystemClock.uptimeMillis()
-        leader = myId < id
-        owd = 0L
-        lastPlaying = false
-        lastTitle = ""
-        send("SMX|PING|" + myId + "|" + System.nanoTime(), ip)
     }
 
     private fun handle(msg: String, ip: InetAddress) {
@@ -454,19 +495,46 @@ object PairLink {
         if (id == myId) return
         val now = SystemClock.uptimeMillis()
         val nm = if (p.size > 3) p[3] else "?"
-        if (t == "HI") {
-            if (peerId == null) { setPeer(id, nm, ip); send("SMX|ACK|" + myId + "|" + myName, ip) }
-            else if (peerId == id) lastSeen = now
-            return
+        val rl = if (p.size > 4 && p[4].isNotEmpty()) p[4][0] else 'C'
+        when (t) {
+            "HI" -> {
+                var pi = nearby[id]
+                if (pi == null) { pi = PeerInfo(id, nm, ip, rl); nearby[id] = pi }
+                pi.name = nm; pi.ip = ip; pi.role = rl; pi.seen = now
+                val m = members[id]
+                if (m != null) { m.seen = now; m.ip = ip }
+            }
+            "REQ" -> {
+                if (!on || rl == role) { send("SMX|DEC|" + myId, ip); return }
+                val m = members[id]
+                if (m != null) { m.seen = now; send("SMX|ACC|" + myId + "|" + sx(myName) + "|" + role, ip); return }
+                if (pending.none { it.id == id }) pending.add(PeerInfo(id, nm, ip, rl))
+            }
+            "ACC" -> addMember(PeerInfo(id, nm, ip, rl))
+            "DEC" -> say("Tinanggihan ang pair request.", 4000)
+            "BYE" -> {
+                val m = members.remove(id)
+                if (m != null) say(m.name + " ay umalis sa pair.", 4000)
+            }
+            else -> {
+                val m = members[id] ?: return
+                m.seen = now
+                m.ip = ip
+                onMsg(m, t, p)
+            }
         }
-        if (t == "ACK") {
-            if (peerId == null) setPeer(id, nm, ip) else if (peerId == id) lastSeen = now
-            return
+    }
+
+    private fun onMsg(m: PeerInfo, t: String, p: List<String>) {
+        when (t) {
+            "PING" -> send("SMX|PONG|" + myId + "|" + (if (p.size > 3) p[3] else "0"), m.ip)
+            "PONG" -> {
+                val t0 = (if (p.size > 3) p[3] else "0").toLongOrNull() ?: return
+                val rtt = (System.nanoTime() - t0) / 1000000L
+                if (rtt >= 0L && rtt <= 2000L) m.owd = if (m.owd == 0L) rtt / 2 else (m.owd * 3 + rtt / 2) / 4
+            }
+            "SY" -> if (role == 'C') onSync(m, p)
         }
-        if (id != peerId) return
-        lastSeen = now
-        peerIp = ip
-        onMsg(t, p)
     }
 
     private fun ctl(): MediaController? {
@@ -484,134 +552,97 @@ object PairLink {
         return pos
     }
 
-    private fun remoteAct() {
-        suppressUntil = SystemClock.uptimeMillis() + 2500
-        leader = false
-    }
-
-    private fun onMsg(t: String, p: List<String>) {
+    // Connector: follow the host
+    private fun onSync(host: PeerInfo, p: List<String>) {
         fun f(i: Int) = if (p.size > i) p[i] else ""
-        when (t) {
-            "PING" -> send("SMX|PONG|" + myId + "|" + f(3), peerIp)
-            "PONG" -> {
-                val t0 = f(3).toLongOrNull() ?: return
-                val rtt = (System.nanoTime() - t0) / 1000000L
-                if (rtt in 0..2000) owd = if (owd == 0L) rtt / 2 else (owd * 3 + rtt / 2) / 4
+        val c = ctl() ?: return
+        val tc = c.transportControls
+        val hPlaying = f(3) == "1"
+        val hPos = f(4).toLongOrNull() ?: 0L
+        val force = f(5) == "1"
+        val mediaId = f(6)
+        val title = f(7)
+        val artist = f(8)
+        val now = SystemClock.uptimeMillis()
+        val mine = c.metadata?.getString(MediaMetadata.METADATA_KEY_TITLE) ?: ""
+        val playing = c.playbackState?.state == PlaybackState.STATE_PLAYING
+        val want = hPos + (if (hPlaying) host.owd else 0L)
+        if (title.isNotEmpty() && mine != title) {
+            if (now - lastSwitch > 7000) {
+                lastSwitch = now
+                if (mediaId.isNotEmpty()) tc.playFromMediaId(mediaId, null) else tc.playFromSearch(title + " " + artist, null)
+                pendTitle = title
+                pendPos = want
+                pendAt = now
+                pendPlay = hPlaying
+                say("Sinusundan ang kanta ng host: " + title, 4000)
             }
-            "PL", "PA", "SK" -> {
-                val c = ctl() ?: return
-                val tc = c.transportControls
-                val pos = f(3).toLongOrNull() ?: 0L
-                remoteAct()
-                if (t == "PL") tc.play() else if (t == "PA") tc.pause()
-                tc.seekTo(max(0L, pos + (if (t == "PA") 0L else owd)))
+            return
+        }
+        if (hPlaying != playing) {
+            if (hPlaying) { tc.play(); tc.seekTo(max(0L, want)) } else { tc.pause(); tc.seekTo(max(0L, hPos)) }
+        } else if (hPlaying) {
+            if (abs(localPos(c) - want) > 200 && (force || now - lastCorr > 4000)) {
+                lastCorr = now
+                tc.seekTo(max(0L, want))
             }
-            "TR" -> {
-                val c = ctl() ?: return
-                val tc = c.transportControls
-                val mediaId = f(3)
-                val title = f(4)
-                val artist = f(5)
-                val pos = f(6).toLongOrNull() ?: 0L
-                val playing = f(7) == "1"
-                val mine = c.metadata?.getString(MediaMetadata.METADATA_KEY_TITLE) ?: ""
-                remoteAct()
-                if (mine != title) {
-                    if (mediaId.isNotEmpty()) tc.playFromMediaId(mediaId, null) else tc.playFromSearch(title + " " + artist, null)
-                    pendTitle = title
-                    pendPos = pos
-                    pendAt = SystemClock.uptimeMillis()
-                    say("Sinusundan ang kanta: " + title, 4000)
-                } else {
-                    if (playing) tc.play()
-                    tc.seekTo(max(0L, pos + owd))
-                }
-            }
-            "ST" -> {
-                if (leader) return
-                val c = ctl() ?: return
-                val playing = c.playbackState?.state == PlaybackState.STATE_PLAYING
-                val peerPlaying = f(3) == "1"
-                val pos = f(4).toLongOrNull() ?: 0L
-                val mine = c.metadata?.getString(MediaMetadata.METADATA_KEY_TITLE) ?: ""
-                val now = SystemClock.uptimeMillis()
-                if (mine != f(5)) return
-                if (peerPlaying != playing) {
-                    remoteAct()
-                    if (peerPlaying) c.transportControls.play() else c.transportControls.pause()
-                } else if (playing && now - lastCorr > 4000) {
-                    val want = pos + owd
-                    if (abs(localPos(c) - want) > 200) {
-                        lastCorr = now
-                        remoteAct()
-                        c.transportControls.seekTo(want)
-                    }
-                }
-            }
+        } else if (force) {
+            tc.seekTo(max(0L, hPos))
         }
     }
 
-    private val loopTask: Runnable = object : Runnable {
-        override fun run() {
-            if (!on) return
-            tick++
-            val now = SystemClock.uptimeMillis()
-            if (peerId == null) {
-                if (tick % 4 == 0) {
-                    val m = "SMX|HI|" + myId + "|" + sx(myName)
-                    send(m, bcast())
-                    send(m, InetAddress.getByName("255.255.255.255"))
-                }
-            } else {
-                if (now - lastSeen > 6000) {
-                    peerId = null
-                    peerIp = null
-                } else {
-                    if (tick % 5 == 0) send("SMX|PING|" + myId + "|" + System.nanoTime(), peerIp)
-                    try { poll(now) } catch (e: Throwable) {}
-                }
-            }
-            h.postDelayed(this, 300)
+    private fun loop(g: Int) {
+        if (!on || g != gen) return
+        tick++
+        val now = SystemClock.uptimeMillis()
+        if (tick % 4 == 0) {
+            val m = "SMX|HI|" + myId + "|" + sx(myName) + "|" + role
+            send(m, bcast())
+            send(m, InetAddress.getByName("255.255.255.255"))
         }
+        for (e in nearby.values) if (now - e.seen > 5000) nearby.remove(e.id)
+        for (m in members.values) {
+            if (now - m.seen > 7000) { members.remove(m.id); say("Naputol ang koneksyon kay " + m.name, 5000) }
+        }
+        if (tick % 5 == 0) for (m in members.values) send("SMX|PING|" + myId + "|" + System.nanoTime(), m.ip)
+        try { if (role == 'H') hostPoll(now) else connPoll(now) } catch (e: Throwable) {}
+        h.postDelayed({ loop(g) }, 300)
     }
 
-    private fun poll(now: Long) {
+    // Host: broadcast state to every connector
+    private fun hostPoll(now: Long) {
+        if (members.isEmpty()) return
         val c = ctl()
         if (c == null) { say("Walang makitang player. I-on ang song info at magpatugtog.", 2000); return }
-        val ps = c.playbackState
         val md = c.metadata
-        val playing = ps?.state == PlaybackState.STATE_PLAYING
+        val playing = c.playbackState?.state == PlaybackState.STATE_PLAYING
         val title = md?.getString(MediaMetadata.METADATA_KEY_TITLE) ?: ""
         val pos = localPos(c)
-        if (pendTitle.isNotEmpty()) {
-            if (title == pendTitle) {
-                c.transportControls.seekTo(max(0L, pendPos + owd + (now - pendAt)))
-                pendTitle = ""
-            } else if (now - pendAt > 6000) {
-                say("Hindi nasunod ng player ang kanta: " + pendTitle + ". Piliin mo ito sa player mo.", 8000)
-                pendTitle = ""
-            }
+        val exp = lastPos + (if (lastPlaying) now - lastPosT else 0L)
+        val changed = title != lastTitle || playing != lastPlaying || abs(pos - exp) > 1500
+        lastTitle = title; lastPlaying = playing; lastPos = pos; lastPosT = now
+        val force = changed || forceNext
+        if (force || tick % 3 == 0) {
+            forceNext = false
+            val id = sx(md?.getString(MediaMetadata.METADATA_KEY_MEDIA_ID) ?: "")
+            val ar = sx(md?.getString(MediaMetadata.METADATA_KEY_ARTIST) ?: "")
+            val msg = "SMX|SY|" + myId + "|" + (if (playing) "1" else "0") + "|" + pos + "|" + (if (force) "1" else "0") + "|" + id + "|" + sx(title) + "|" + ar
+            for (m in members.values) send(msg, m.ip)
         }
-        if (now >= suppressUntil) {
-            val exp = lastPos + (if (lastPlaying) now - lastPosT else 0L)
-            if (title.isNotEmpty() && title != lastTitle) {
-                leader = true
-                val id = sx(md?.getString(MediaMetadata.METADATA_KEY_MEDIA_ID) ?: "")
-                val ar = sx(md?.getString(MediaMetadata.METADATA_KEY_ARTIST) ?: "")
-                send("SMX|TR|" + myId + "|" + id + "|" + sx(title) + "|" + ar + "|" + pos + "|" + (if (playing) "1" else "0"), peerIp)
-            } else if (playing != lastPlaying) {
-                leader = true
-                send("SMX|" + (if (playing) "PL" else "PA") + "|" + myId + "|" + pos, peerIp)
-            } else if (title == lastTitle && abs(pos - exp) > 1500) {
-                leader = true
-                send("SMX|SK|" + myId + "|" + pos, peerIp)
-            }
+    }
+
+    private fun connPoll(now: Long) {
+        if (pendTitle.isEmpty()) return
+        val c = ctl() ?: return
+        val title = c.metadata?.getString(MediaMetadata.METADATA_KEY_TITLE) ?: ""
+        if (title == pendTitle) {
+            if (pendPlay) c.transportControls.play()
+            c.transportControls.seekTo(max(0L, pendPos + (now - pendAt)))
+            pendTitle = ""
+        } else if (now - pendAt > 7000) {
+            say("Hindi nasunod ng player ang kanta: " + pendTitle + ". Piliin mo ito sa player mo.", 8000)
+            pendTitle = ""
         }
-        lastTitle = title
-        lastPlaying = playing
-        lastPos = pos
-        lastPosT = now
-        if (leader && playing && tick % 3 == 0) send("SMX|ST|" + myId + "|1|" + pos + "|" + sx(title), peerIp)
     }
 }
 
@@ -882,6 +913,12 @@ class MainActivity : Activity() {
     private lateinit var permTv: TextView
     private lateinit var powerTv: TextView
     private lateinit var pairTv: TextView
+    private var pairDlg: AlertDialog? = null
+    private lateinit var pairBody: LinearLayout
+    private var pairSig = ""
+    private var pairStTv: TextView? = null
+    private var popup: AlertDialog? = null
+    private var lastPairOn = false
     private var lastE = 0L
     private var lastAtt = 0L
     private lateinit var kVol: KnobView
@@ -941,6 +978,9 @@ class MainActivity : Activity() {
                 lastVol = curV
                 kVol.show(curV.toFloat() / max(1, am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)))
             }
+            if (lastPairOn != PairLink.on) { lastPairOn = PairLink.on; updatePair() }
+            if (pairDlg != null) refreshPair()
+            checkIncoming()
             ui.postDelayed(this, 250)
         }
     }
@@ -1002,6 +1042,8 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         ui.removeCallbacks(loop)
+        pairDlg?.dismiss()
+        popup?.dismiss()
         Choreographer.getInstance().removeFrameCallback(frameCb)
         super.onDestroy()
     }
@@ -1066,7 +1108,7 @@ class MainActivity : Activity() {
         pairTv = tv("PAIR", 13f, TX)
         pairTv.gravity = Gravity.CENTER
         pairTv.setPadding(dp(12), dp(8), dp(12), dp(8))
-        pairTv.setOnClickListener { setPair(!PairLink.on) }
+        pairTv.setOnClickListener { showPairDialog() }
         val pm = lp(-2, -2)
         pm.rightMargin = dp(6)
         hdr.addView(pairTv, pm)
@@ -1369,9 +1411,118 @@ class MainActivity : Activity() {
         return c
     }
 
-    private fun setPair(on: Boolean) {
-        if (on) PairLink.start(applicationContext) else PairLink.stop()
-        updatePair()
+    private fun peerRow(label: String, btn: String, enabled: Boolean, act: () -> Unit): View {
+        val r = LinearLayout(this)
+        r.gravity = Gravity.CENTER_VERTICAL
+        r.setPadding(0, dp(6), 0, dp(6))
+        r.addView(tv(label, 14f, TX), lp(0, -2, 1f))
+        val b = tv(btn, 13f, if (enabled) DARK else MUTED)
+        b.gravity = Gravity.CENTER
+        b.setPadding(dp(14), dp(8), dp(14), dp(8))
+        b.background = bg(if (enabled) GOLD else 0x22FFFFFF, 14)
+        if (enabled) b.setOnClickListener { act() }
+        r.addView(b, lp(-2, -2))
+        return r
+    }
+
+    private fun pairRole(r: Char) {
+        if (PairLink.on) PairLink.start(applicationContext, r) else PairLink.role = r
+        pairSig = ""
+    }
+
+    private fun showPairDialog() {
+        if (pairDlg != null) return
+        val sv = ScrollView(this)
+        pairBody = LinearLayout(this)
+        pairBody.orientation = LinearLayout.VERTICAL
+        pairBody.setPadding(dp(18), dp(16), dp(18), dp(8))
+        sv.addView(pairBody)
+        val dlg = AlertDialog.Builder(this).setView(sv).setNegativeButton("Isara", null).create()
+        dlg.setOnDismissListener { pairDlg = null }
+        pairDlg = dlg
+        pairSig = ""
+        dlg.show()
+        dlg.window?.setBackgroundDrawable(bg(0xFF16172B.toInt(), 22))
+        refreshPair()
+    }
+
+    private fun refreshPair() {
+        pairStTv?.text = PairLink.statusText()
+        val sb = StringBuilder()
+        sb.append(PairLink.on).append(PairLink.role)
+        val near = PairLink.nearby.values.sortedBy { it.name }
+        val mem = PairLink.members.values.sortedBy { it.name }
+        for (e in near) sb.append("|n").append(e.id).append(e.role).append(e.name)
+        for (m in mem) sb.append("|m").append(m.id)
+        val sig = sb.toString()
+        if (sig == pairSig) return
+        pairSig = sig
+        pairBody.removeAllViews()
+        pairBody.addView(tv("Pair mode", 20f, TX))
+        val sub = tv("Host: susundan ng ibang device ang tugtog mo. Connector: susunod ka sa tugtog ng Host.", 12f, MUTED)
+        sub.setPadding(0, dp(4), 0, dp(10))
+        pairBody.addView(sub)
+        val seg = LinearLayout(this)
+        seg.background = bg(0x4D000000, 16)
+        seg.setPadding(dp(4), dp(4), dp(4), dp(4))
+        for ((lbl, r) in listOf("Host" to 'H', "Connector" to 'C')) {
+            val b = tv(lbl, 15f, if (PairLink.role == r) DARK else TX)
+            b.gravity = Gravity.CENTER
+            b.setPadding(0, dp(10), 0, dp(10))
+            if (PairLink.role == r) b.background = bg(GOLD, 12)
+            b.setOnClickListener { pairRole(r) }
+            seg.addView(b, lp(0, -2, 1f))
+        }
+        pairBody.addView(seg)
+        val pw = tv(if (PairLink.on) "I-off ang Pair" else "I-on ang Pair", 15f, DARK)
+        pw.gravity = Gravity.CENTER
+        pw.setPadding(0, dp(12), 0, dp(12))
+        pw.background = bg(if (PairLink.on) 0xFFFF8A8A.toInt() else CYAN, 14)
+        pw.setOnClickListener {
+            if (PairLink.on) PairLink.stop() else PairLink.start(applicationContext, PairLink.role)
+            pairSig = ""
+        }
+        val pwl = lp(-1, -2)
+        pwl.topMargin = dp(10)
+        pairBody.addView(pw, pwl)
+        val stv = tv(PairLink.statusText(), 13f, GOLD)
+        stv.setPadding(0, dp(10), 0, dp(6))
+        pairStTv = stv
+        pairBody.addView(stv)
+        if (!PairLink.on) return
+        val h1 = tv("Mga device sa malapit", 14f, TX)
+        h1.setPadding(0, dp(6), 0, dp(2))
+        pairBody.addView(h1)
+        if (near.isEmpty()) pairBody.addView(tv("Wala pang nakikita. Buksan din ang Pair sa kabilang phone na nasa parehong WiFi.", 12f, MUTED))
+        for (e in near) {
+            val rt = if (e.role == 'H') "Host" else "Connector"
+            if (PairLink.members.containsKey(e.id)) pairBody.addView(peerRow(e.name + " • " + rt, "Nakakonekta", false) {})
+            else if (e.role != PairLink.role) pairBody.addView(peerRow(e.name + " • " + rt, "Pair", true) {
+                PairLink.request(e)
+                Toast.makeText(this, "Humingi na ng pair kay " + e.name, Toast.LENGTH_SHORT).show()
+            })
+            else pairBody.addView(peerRow(e.name + " • " + rt, "Parehong role", false) {})
+        }
+        if (mem.isNotEmpty()) {
+            val h2 = tv("Nakakonekta", 14f, TX)
+            h2.setPadding(0, dp(12), 0, dp(2))
+            pairBody.addView(h2)
+            for (m in mem) pairBody.addView(peerRow(m.name, "Alis", true) { PairLink.disconnect(m.id); pairSig = "" })
+        }
+    }
+
+    private fun checkIncoming() {
+        if (popup != null || isFinishing) return
+        val pi = PairLink.pending.peek() ?: return
+        val rt = if (pi.role == 'H') "Host" else "Connector"
+        val msg = pi.name + " (" + rt + ") ay gustong makipag-pair sa iyo. " +
+            (if (pi.role == 'H') "Susundan mo ang tugtog niya." else "Susundan niya ang tugtog mo.")
+        val d = AlertDialog.Builder(this).setTitle("Pair request").setMessage(msg).setCancelable(false)
+            .setPositiveButton("Accept") { _, _ -> PairLink.accept(pi); popup = null; pairSig = "" }
+            .setNegativeButton("Decline") { _, _ -> PairLink.decline(pi); popup = null }
+            .create()
+        popup = d
+        d.show()
     }
 
     private fun updatePair() {
@@ -1544,8 +1695,8 @@ class MainActivity : Activity() {
             has("mixer.*(off|patay)|(off|patay).*mixer|bypass|normal na tunog") -> { setPower(false); "Naka-OFF na ang mixer. Normal na ang tunog ngayon." }
             has("mixer.*\\bon\\b|buksan.*mixer|i-on.*mixer") -> { setPower(true); "Naka-ON na ulit ang mixer." }
             has("\\bpair\\b|ipares|kapares|ipareha") -> {
-                if (has("off|patay|tigil|stop|alis|disconnect")) { setPair(false); "Pinatay ko na ang pair mode." }
-                else { setPair(true); "Pair mode ON. Buksan din ito sa kabilang phone na nasa parehong WiFi, at kusa kayong magkokonekta." }
+                if (has("off|patay|tigil|stop|alis|disconnect")) { PairLink.stop(); "Pinatay ko na ang pair mode." }
+                else { showPairDialog(); "Binuksan ko ang Pair window. Piliin kung Host o Connector, i-on, at pumili ng device." }
             }
             has("\\b(next|skip)\\b|susunod") -> if (tc == null) noCtl else { tc.skipToNext(); "Sige, susunod na kanta." }
             has("\\b(prev|previous)\\b|nakaraan|dating kanta") -> if (tc == null) noCtl else { tc.skipToPrevious(); "Balik sa nakaraang kanta." }
