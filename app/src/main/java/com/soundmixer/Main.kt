@@ -7,7 +7,6 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.*
 import android.graphics.drawable.GradientDrawable
-import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.media.audiofx.AudioEffect
 import android.media.audiofx.BassBoost
@@ -347,8 +346,6 @@ class PeerInfo(val id: String, var name: String, var ip: InetAddress, var role: 
     @Volatile var owd = 0L
     @Volatile var vol = 50
     @Volatile var lastCtl = 0L
-    @Volatile var lat = 45
-    @Volatile var off = 0
     val eq = FloatArray(5)
 }
 
@@ -370,9 +367,6 @@ object PairLink {
     @Volatile private var warn = ""
     @Volatile private var warnUntil = 0L
     @Volatile private var forceNext = false
-    @Volatile var offsetMs = 0
-    @Volatile var latMs = 45
-    @Volatile private var offsetDirty = true
     private var lastPlaying = false
     private var lastTitle = ""
     private var lastPos = 0L
@@ -399,8 +393,6 @@ object PairLink {
 
     fun start(c: Context, r: Char) {
         ctx = c.applicationContext
-        try { offsetMs = c.applicationContext.getSharedPreferences("mix", Context.MODE_PRIVATE).getInt("off", 0) } catch (e: Throwable) {}
-        latMs = estLat()
         if (on && role == r) return
         if (on) stop()
         role = r
@@ -464,32 +456,10 @@ object PairLink {
         send("SMX|DEC|" + myId, pi.ip)
     }
 
-    fun setOffset(v: Int) {
-        offsetMs = v.coerceIn(-500, 500)
-        offsetDirty = true
-        try {
-            val ed = ctx?.getSharedPreferences("mix", Context.MODE_PRIVATE)?.edit()
-            if (ed != null) { ed.putInt("off", offsetMs); ed.apply() }
-        } catch (e: Throwable) {}
-    }
-
-    private fun estLat(): Int {
-        val c = ctx ?: return 45
-        return try {
-            val am = c.getSystemService(AudioManager::class.java)
-            var lat = 45
-            for (d in am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
-                if (d.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP) lat = 180
-                else if (lat < 100 && (d.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES || d.type == AudioDeviceInfo.TYPE_WIRED_HEADSET || d.type == AudioDeviceInfo.TYPE_USB_HEADSET)) lat = 25
-            }
-            lat
-        } catch (e: Throwable) { 45 }
-    }
-
     fun control(id: String, kind: String, idx: Int, v: Float) {
         val m = members[id] ?: return
         m.lastCtl = SystemClock.uptimeMillis()
-        if (kind == "V") m.vol = v.toInt() else if (kind == "O") m.off = v.toInt() else if (idx >= 0 && idx < 5) m.eq[idx] = v
+        if (kind == "V") m.vol = v.toInt() else if (idx >= 0 && idx < 5) m.eq[idx] = v
         send("SMX|RC|" + myId + "|" + kind + "|" + idx + "|" + v, m.ip)
     }
 
@@ -513,7 +483,6 @@ object PairLink {
     private fun sendState() {
         val sb = StringBuilder("SMX|DS|" + myId + "|" + localVolPct())
         for (i in 0 until 5) sb.append("|").append(Engine.pairBands[i])
-        sb.append("|").append(latMs).append("|").append(offsetMs)
         val msg = sb.toString()
         for (m in members.values) send(msg, m.ip)
     }
@@ -624,15 +593,13 @@ object PairLink {
                 val kind = if (p.size > 3) p[3] else ""
                 val idx = (if (p.size > 4) p[4] else "0").toIntOrNull() ?: 0
                 val v = (if (p.size > 5) p[5] else "0").toFloatOrNull() ?: return
-                if (kind == "V") setVol(v) else if (kind == "O") setOffset(v.toInt()) else if (kind == "E" && idx >= 0 && idx < 5) Engine.setPair(idx, v)
+                if (kind == "V") setVol(v) else if (kind == "E" && idx >= 0 && idx < 5) Engine.setPair(idx, v)
                 sendState()
             }
             "DS" -> {
                 if (SystemClock.uptimeMillis() - m.lastCtl > 1500) {
                     m.vol = (if (p.size > 3) p[3] else "50").toIntOrNull() ?: 50
                     for (i in 0 until 5) m.eq[i] = (if (p.size > 4 + i) p[4 + i] else "0").toFloatOrNull() ?: 0f
-                    m.lat = (if (p.size > 9) p[9] else "45").toIntOrNull() ?: 45
-                    m.off = (if (p.size > 10) p[10] else "0").toIntOrNull() ?: 0
                 }
             }
         }
@@ -660,14 +627,14 @@ object PairLink {
         val tc = c.transportControls
         val hPlaying = f(3) == "1"
         val hPos = f(4).toLongOrNull() ?: 0L
-        val force = f(5) == "1" || offsetDirty
+        val force = f(5) == "1"
         val mediaId = f(6)
         val title = f(7)
         val artist = f(8)
         val now = SystemClock.uptimeMillis()
         val mine = c.metadata?.getString(MediaMetadata.METADATA_KEY_TITLE) ?: ""
         val playing = c.playbackState?.state == PlaybackState.STATE_PLAYING
-        val want = hPos + (if (hPlaying) host.owd + (latMs - host.lat) + offsetMs else 0L)
+        val want = hPos + (if (hPlaying) host.owd else 0L)
         if (title.isNotEmpty() && mine != title) {
             if (now - lastSwitch > 7000) {
                 lastSwitch = now
@@ -683,11 +650,10 @@ object PairLink {
         if (hPlaying != playing) {
             if (hPlaying) { tc.play(); tc.seekTo(max(0L, want)) } else { tc.pause(); tc.seekTo(max(0L, hPos)) }
         } else if (hPlaying) {
-            if (abs(localPos(c) - want) > 120 && (force || now - lastCorr > 3000)) {
+            if (abs(localPos(c) - want) > 200 && (force || now - lastCorr > 4000)) {
                 lastCorr = now
                 tc.seekTo(max(0L, want))
             }
-            offsetDirty = false
         } else if (force) {
             tc.seekTo(max(0L, hPos))
         }
@@ -707,7 +673,6 @@ object PairLink {
             if (now - m.seen > 7000) { members.remove(m.id); say("Naputol ang koneksyon kay " + m.name, 5000) }
         }
         if (tick % 5 == 0) for (m in members.values) send("SMX|PING|" + myId + "|" + System.nanoTime(), m.ip)
-        if (tick % 10 == 1) latMs = estLat()
         if (tick % 4 == 0 && members.isNotEmpty()) sendState()
         try { if (role == 'H') hostPoll(now) else connPoll(now) } catch (e: Throwable) {}
         h.postDelayed({ loop(g) }, 300)
@@ -1776,45 +1741,6 @@ class MainActivity : Activity() {
         })
         vr.addView(sb, lp(0, -2, 1f))
         card.addView(vr)
-        val showSync = if (m == null) PairLink.role == 'C' else m.role == 'C'
-        if (showSync) {
-            val sr = LinearLayout(this)
-            sr.gravity = Gravity.CENTER_VERTICAL
-            sr.addView(tv("Sync", 13f, MUTED), lp(dp(64), -2))
-            val ssb = SeekBar(this)
-            ssb.max = 1000
-            ssb.progressTintList = ColorStateList.valueOf(GOLD)
-            ssb.thumbTintList = ColorStateList.valueOf(GOLD)
-            val vt = tv("0 ms", 12f, GOLD)
-            vt.gravity = Gravity.END
-            var dragS = false
-            ssb.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(s: SeekBar?, pr: Int, user: Boolean) {
-                    if (!user) return
-                    val o = pr - 500
-                    vt.text = (if (o > 0) "+" else "") + o + " ms"
-                    if (m == null) PairLink.setOffset(o) else PairLink.control(m.id, "O", 0, o.toFloat())
-                }
-                override fun onStartTrackingTouch(s: SeekBar?) { dragS = true }
-                override fun onStopTrackingTouch(s: SeekBar?) { dragS = false }
-            })
-            vt.setOnClickListener { if (m == null) PairLink.setOffset(0) else PairLink.control(m.id, "O", 0, 0f) }
-            sr.addView(ssb, lp(0, -2, 1f))
-            sr.addView(vt, lp(dp(70), -2))
-            card.addView(sr)
-            val info = tv("", 11f, MUTED)
-            card.addView(info)
-            pairRefs.add {
-                val o = if (m == null) PairLink.offsetMs else m.off
-                val lat = if (m == null) PairLink.latMs else m.lat
-                if (!dragS) {
-                    if (ssb.progress != o + 500) ssb.progress = o + 500
-                    vt.text = (if (o > 0) "+" else "") + o + " ms"
-                }
-                val txt = "Auto latency ~" + lat + " ms. Itaas ang Sync kung huli ang tunog ng device na ito."
-                if (info.text.toString() != txt) info.text = txt
-            }
-        }
         val vals = if (m == null) Engine.pairBands else m.eq
         val bv = Band5View(this, vals) { i, v -> if (m == null) Engine.setPair(i, v) else PairLink.control(m.id, "E", i, v) }
         card.addView(bv, lp(-1, -2))
