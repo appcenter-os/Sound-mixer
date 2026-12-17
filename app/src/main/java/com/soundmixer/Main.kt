@@ -45,6 +45,27 @@ val DARK = 0xFF1A1205.toInt()
 object Engine {
     val freqs = DoubleArray(32) { 20.0 * 1000.0.pow(it / 31.0) }
     val bands = FloatArray(32)
+    val pairBands = FloatArray(5)
+    private val pairCurve = FloatArray(32)
+    private val pairF = doubleArrayOf(60.0, 250.0, 1000.0, 4000.0, 12000.0)
+
+    fun setPair(i: Int, v: Float) {
+        pairBands[i] = v.coerceIn(-12f, 12f)
+        for (b in 0 until 32) {
+            val f = freqs[b]
+            val g: Float
+            if (f <= pairF[0]) g = pairBands[0]
+            else if (f >= pairF[4]) g = pairBands[4]
+            else {
+                var k = 0
+                while (k < 3 && f > pairF[k + 1]) k++
+                val t = ((ln(f) - ln(pairF[k])) / (ln(pairF[k + 1]) - ln(pairF[k]))).toFloat()
+                g = pairBands[k] + (pairBands[k + 1] - pairBands[k]) * t
+            }
+            pairCurve[b] = g
+        }
+        requestApply()
+    }
     val level = FloatArray(32)
     val rep = FloatArray(6)
     var bass = 0f
@@ -181,7 +202,7 @@ object Engine {
                 val dp = fx.dp ?: continue
                 try {
                     for (b in 0 until 32) {
-                        val g = bands[b] + bassCurve(b)
+                        val g = (bands[b] + bassCurve(b) + pairCurve[b]).coerceIn(-20f, 20f)
                         if (!(abs(g - fx.last[b]) < eps)) {
                             val cut = min(20000.0, freqs[b] * 1.1178).toFloat()
                             dp.setPreEqBandAllChannelsTo(b, DynamicsProcessing.EqBand(true, cut, g))
@@ -269,7 +290,7 @@ object Engine {
         for (i in 4..27) m += db[i]
         if (m / 24f < 3f) { silent = true; note = "Waiting for sound…"; return }
         silent = false
-        val pre = FloatArray(32) { db[it] - (bands[it] + bassCurve(it)) }
+        val pre = FloatArray(32) { db[it] - (bands[it] + bassCurve(it) + pairCurve[it]) }
         var sx = 0.0; var sy = 0.0; var sxx = 0.0; var sxy = 0.0; var c = 0
         for (i in 4..29) {
             val x = log2(freqs[i])
@@ -323,6 +344,9 @@ object Engine {
 class PeerInfo(val id: String, var name: String, var ip: InetAddress, var role: Char) {
     @Volatile var seen = 0L
     @Volatile var owd = 0L
+    @Volatile var vol = 50
+    @Volatile var lastCtl = 0L
+    val eq = FloatArray(5)
 }
 
 object PairLink {
@@ -432,6 +456,37 @@ object PairLink {
         send("SMX|DEC|" + myId, pi.ip)
     }
 
+    fun control(id: String, kind: String, idx: Int, v: Float) {
+        val m = members[id] ?: return
+        m.lastCtl = SystemClock.uptimeMillis()
+        if (kind == "V") m.vol = v.toInt() else if (idx >= 0 && idx < 5) m.eq[idx] = v
+        send("SMX|RC|" + myId + "|" + kind + "|" + idx + "|" + v, m.ip)
+    }
+
+    fun localVolPct(): Int {
+        val c = ctx ?: return 50
+        return try {
+            val am = c.getSystemService(AudioManager::class.java)
+            am.getStreamVolume(AudioManager.STREAM_MUSIC) * 100 / max(1, am.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
+        } catch (e: Throwable) { 50 }
+    }
+
+    private fun setVol(pct: Float) {
+        val c = ctx ?: return
+        try {
+            val am = c.getSystemService(AudioManager::class.java)
+            val mx = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+            am.setStreamVolume(AudioManager.STREAM_MUSIC, (pct / 100f * mx).roundToInt().coerceIn(0, mx), 0)
+        } catch (e: Throwable) {}
+    }
+
+    private fun sendState() {
+        val sb = StringBuilder("SMX|DS|" + myId + "|" + localVolPct())
+        for (i in 0 until 5) sb.append("|").append(Engine.pairBands[i])
+        val msg = sb.toString()
+        for (m in members.values) send(msg, m.ip)
+    }
+
     fun disconnect(id: String) {
         val m = members.remove(id)
         if (m != null) send("SMX|BYE|" + myId, m.ip)
@@ -534,6 +589,19 @@ object PairLink {
                 if (rtt >= 0L && rtt <= 2000L) m.owd = if (m.owd == 0L) rtt / 2 else (m.owd * 3 + rtt / 2) / 4
             }
             "SY" -> if (role == 'C') onSync(m, p)
+            "RC" -> {
+                val kind = if (p.size > 3) p[3] else ""
+                val idx = (if (p.size > 4) p[4] else "0").toIntOrNull() ?: 0
+                val v = (if (p.size > 5) p[5] else "0").toFloatOrNull() ?: return
+                if (kind == "V") setVol(v) else if (kind == "E" && idx >= 0 && idx < 5) Engine.setPair(idx, v)
+                sendState()
+            }
+            "DS" -> {
+                if (SystemClock.uptimeMillis() - m.lastCtl > 1500) {
+                    m.vol = (if (p.size > 3) p[3] else "50").toIntOrNull() ?: 50
+                    for (i in 0 until 5) m.eq[i] = (if (p.size > 4 + i) p[4 + i] else "0").toFloatOrNull() ?: 0f
+                }
+            }
         }
     }
 
@@ -605,6 +673,7 @@ object PairLink {
             if (now - m.seen > 7000) { members.remove(m.id); say("Naputol ang koneksyon kay " + m.name, 5000) }
         }
         if (tick % 5 == 0) for (m in members.values) send("SMX|PING|" + myId + "|" + System.nanoTime(), m.ip)
+        if (tick % 4 == 0 && members.isNotEmpty()) sendState()
         try { if (role == 'H') hostPoll(now) else connPoll(now) } catch (e: Throwable) {}
         h.postDelayed({ loop(g) }, 300)
     }
@@ -901,6 +970,88 @@ class EqView(c: Context, private val rows: Int, private val onUser: () -> Unit) 
     }
 }
 
+val RAINBOW = intArrayOf(0xFFFF5C5C.toInt(), 0xFFFFA94D.toInt(), 0xFFFFE066.toInt(), 0xFF69DB7C.toInt(), 0xFF4DABF7.toInt(), 0xFFB197FC.toInt())
+
+class RainbowTextView(c: Context) : TextView(c) {
+    private var sh: LinearGradient? = null
+    private val m = Matrix()
+
+    override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
+        super.onSizeChanged(w, h, ow, oh)
+        val cols = IntArray(RAINBOW.size + 1) { if (it < RAINBOW.size) RAINBOW[it] else RAINBOW[0] }
+        sh = LinearGradient(0f, 0f, max(1, w).toFloat(), 0f, cols, null, Shader.TileMode.REPEAT)
+    }
+
+    override fun onDraw(cv: Canvas) {
+        val s = sh
+        if (s != null) {
+            m.setTranslate((SystemClock.uptimeMillis() % 4000L) / 4000f * width, 0f)
+            s.setLocalMatrix(m)
+            paint.shader = s
+        }
+        super.onDraw(cv)
+        postInvalidateOnAnimation()
+    }
+}
+
+class Band5View(c: Context, private val vals: FloatArray, private val onUser: (Int, Float) -> Unit) : View(c) {
+    private val d = c.resources.displayMetrics.density
+    private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val labs = arrayOf("60", "250", "1k", "4k", "12k")
+    private var act = -1
+
+    override fun onMeasure(w: Int, h: Int) {
+        setMeasuredDimension(View.MeasureSpec.getSize(w), (150 * d).toInt())
+    }
+
+    private fun y0() = 18 * d
+    private fun y1() = height - 26 * d
+
+    override fun onDraw(cv: Canvas) {
+        val colW = width / 5f
+        val a = y0()
+        val b = y1()
+        val yc = (a + b) / 2
+        for (i in 0 until 5) {
+            val cx = (i + 0.5f) * colW
+            p.style = Paint.Style.STROKE
+            p.strokeWidth = 5 * d
+            p.strokeCap = Paint.Cap.ROUND
+            p.color = 0x22FFFFFF
+            cv.drawLine(cx, a, cx, b, p)
+            val y = a + (12 - vals[i]) / 24f * (b - a)
+            p.color = RAINBOW[i]
+            cv.drawLine(cx, yc, cx, y, p)
+            p.style = Paint.Style.FILL
+            p.color = TX
+            cv.drawCircle(cx, y, 9 * d, p)
+            p.color = RAINBOW[i]
+            cv.drawCircle(cx, y, 5 * d, p)
+            p.color = MUTED
+            p.textSize = 11 * d
+            p.textAlign = Paint.Align.CENTER
+            val v = vals[i]
+            cv.drawText((if (v > 0) "+" else "") + v.roundToInt() + " dB", cx, a - 5 * d, p)
+            cv.drawText(labs[i], cx, b + 18 * d, p)
+        }
+    }
+
+    override fun onTouchEvent(e: MotionEvent): Boolean {
+        parent?.requestDisallowInterceptTouchEvent(true)
+        when (e.action) {
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
+                if (e.action == MotionEvent.ACTION_DOWN) act = (e.x / (width / 5f)).toInt().coerceIn(0, 4)
+                if (act >= 0) {
+                    val nv = (((12 - (e.y - y0()) / (y1() - y0()) * 24f) * 2).roundToInt() / 2f).coerceIn(-12f, 12f)
+                    if (nv != vals[act]) { vals[act] = nv; onUser(act, nv); invalidate() }
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> act = -1
+        }
+        return true
+    }
+}
+
 class MainActivity : Activity() {
     private val ui = Handler(Looper.getMainLooper())
     private val d by lazy { resources.displayMetrics.density }
@@ -916,6 +1067,9 @@ class MainActivity : Activity() {
     private var pairDlg: AlertDialog? = null
     private lateinit var pairBody: LinearLayout
     private var pairSig = ""
+    private lateinit var pairPageBody: LinearLayout
+    private var pairPgSig = "x"
+    private val pairRefs = ArrayList<() -> Unit>()
     private var pairStTv: TextView? = null
     private var popup: AlertDialog? = null
     private var lastPairOn = false
@@ -980,6 +1134,11 @@ class MainActivity : Activity() {
             }
             if (lastPairOn != PairLink.on) { lastPairOn = PairLink.on; updatePair() }
             if (pairDlg != null) refreshPair()
+            val paired = PairLink.members.isNotEmpty()
+            val want = if (paired) View.VISIBLE else View.GONE
+            if (tabs[3].visibility != want) tabs[3].visibility = want
+            if (!paired && tab == 3) show(0)
+            if (tab == 3) refreshPairPage()
             checkIncoming()
             ui.postDelayed(this, 250)
         }
@@ -1052,15 +1211,16 @@ class MainActivity : Activity() {
         val root = LinearLayout(this)
         root.orientation = if (land) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
         val frame = FrameLayout(this)
-        pages = arrayOf(mixerPage(), eqPage(), aiPage())
+        pages = arrayOf(mixerPage(), eqPage(), aiPage(), pairPage())
         for (pg in pages) frame.addView(pg, FrameLayout.LayoutParams(-1, -1))
         val nav = LinearLayout(this)
         nav.orientation = if (land) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
         nav.setBackgroundColor(0xCC0C0D14.toInt())
         nav.setPadding(dp(8), dp(6), dp(8), dp(8))
-        val names = arrayOf("Mixer", "Equalizer", "AI")
-        tabs = Array(3) { i ->
-            val t = tv(names[i], 14f, MUTED)
+        val names = arrayOf("Mixer", "Equalizer", "AI", "Pair")
+        tabs = Array(4) { i ->
+            val t: TextView = if (i == 3) RainbowTextView(this) else tv(names[i], 14f, MUTED)
+            if (i == 3) { t.text = names[i]; t.textSize = 14f; t.typeface = Typeface.DEFAULT_BOLD }
             t.gravity = Gravity.CENTER
             t.setPadding(0, dp(12), 0, dp(12))
             t.setOnClickListener { show(i) }
@@ -1088,17 +1248,19 @@ class MainActivity : Activity() {
         stack.addView(dimV, FrameLayout.LayoutParams(-1, -1))
         stack.addView(root, FrameLayout.LayoutParams(-1, -1))
         setContentView(stack)
+        tabs[3].visibility = View.GONE
         show(startTab)
         setAuto(Engine.auto)
     }
 
     private fun show(i: Int) {
         tab = i
-        for (k in 0..2) {
+        for (k in 0..3) {
             pages[k].visibility = if (k == i) View.VISIBLE else View.GONE
             tabs[k].setTextColor(if (k == i) GOLD else MUTED)
             tabs[k].background = if (k == i) bg(0x1AF0C879, 14) else null
         }
+        if (i == 3) refreshPairPage()
     }
 
     private fun mixerPage(): View {
@@ -1509,6 +1671,90 @@ class MainActivity : Activity() {
             pairBody.addView(h2)
             for (m in mem) pairBody.addView(peerRow(m.name, "Alis", true) { PairLink.disconnect(m.id); pairSig = "" })
         }
+    }
+
+    private fun pairPage(): View {
+        val sv = ScrollView(this)
+        pairPageBody = LinearLayout(this)
+        pairPageBody.orientation = LinearLayout.VERTICAL
+        pairPageBody.setPadding(dp(14), dp(12), dp(14), dp(12))
+        sv.addView(pairPageBody)
+        return sv
+    }
+
+    private fun localVolPct(): Int = am.getStreamVolume(AudioManager.STREAM_MUSIC) * 100 / max(1, am.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
+
+    private fun refreshPairPage() {
+        val mem = PairLink.members.values.sortedBy { it.name }
+        val sig = mem.joinToString(",") { it.id }
+        if (sig != pairPgSig) {
+            pairPgSig = sig
+            pairRefs.clear()
+            pairPageBody.removeAllViews()
+            val hd = RainbowTextView(this)
+            hd.text = "PAIR"
+            hd.textSize = 26f
+            hd.typeface = Typeface.DEFAULT_BOLD
+            pairPageBody.addView(hd)
+            val sub = tv("Volume at 5-band mixer ng bawat nakakonektang device.", 12f, MUTED)
+            sub.setPadding(0, dp(2), 0, dp(10))
+            pairPageBody.addView(sub)
+            pairPageBody.addView(deviceCard("Ikaw • " + Build.MODEL, null))
+            for (m in mem) pairPageBody.addView(deviceCard(m.name, m))
+        }
+        for (r in pairRefs) r()
+    }
+
+    private fun deviceCard(title: String, m: PeerInfo?): View {
+        val card = LinearLayout(this)
+        card.orientation = LinearLayout.VERTICAL
+        card.background = bg(0x38000000, 20)
+        card.setPadding(dp(12), 0, dp(12), dp(10))
+        val strip = View(this)
+        val gd = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, RAINBOW)
+        gd.cornerRadius = dp(2).toFloat()
+        strip.background = gd
+        card.addView(strip, lp(-1, dp(4)))
+        val nm = tv(title, 16f, TX)
+        nm.setPadding(0, dp(10), 0, dp(4))
+        card.addView(nm)
+        val vr = LinearLayout(this)
+        vr.gravity = Gravity.CENTER_VERTICAL
+        vr.addView(tv("Volume", 13f, MUTED), lp(dp(64), -2))
+        val sb = SeekBar(this)
+        sb.max = 100
+        sb.progressTintList = ColorStateList.valueOf(CYAN)
+        sb.thumbTintList = ColorStateList.valueOf(CYAN)
+        var dragging = false
+        sb.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(s: SeekBar?, pr: Int, user: Boolean) {
+                if (!user) return
+                if (m == null) {
+                    try {
+                        val mx = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                        am.setStreamVolume(AudioManager.STREAM_MUSIC, (pr / 100f * mx).roundToInt(), 0)
+                    } catch (e: Throwable) {}
+                } else PairLink.control(m.id, "V", 0, pr.toFloat())
+            }
+            override fun onStartTrackingTouch(s: SeekBar?) { dragging = true }
+            override fun onStopTrackingTouch(s: SeekBar?) { dragging = false }
+        })
+        vr.addView(sb, lp(0, -2, 1f))
+        card.addView(vr)
+        val vals = if (m == null) Engine.pairBands else m.eq
+        val bv = Band5View(this, vals) { i, v -> if (m == null) Engine.setPair(i, v) else PairLink.control(m.id, "E", i, v) }
+        card.addView(bv, lp(-1, -2))
+        pairRefs.add {
+            if (!dragging) {
+                val cur = if (m == null) localVolPct() else m.vol
+                if (sb.progress != cur) sb.progress = cur
+            }
+            bv.invalidate()
+        }
+        val cl = lp(-1, -2)
+        cl.bottomMargin = dp(12)
+        card.layoutParams = cl
+        return card
     }
 
     private fun checkIncoming() {
