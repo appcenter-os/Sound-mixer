@@ -355,6 +355,7 @@ const val AUDIO_PORT = 47475
 
 object Broadcaster {
     @Volatile var running = false
+    @Volatile var lastSound = 0L
     private var rec: AudioRecord? = null
     private var mp: MediaProjection? = null
     private var asock: DatagramSocket? = null
@@ -384,6 +385,7 @@ object Broadcaster {
             rec = r
             mp = p
             asock = DatagramSocket()
+            lastSound = SystemClock.uptimeMillis()
             running = true
             Thread { loop(r) }.start()
         } catch (e: Throwable) {
@@ -417,6 +419,12 @@ object Broadcaster {
             if (n <= 0) {
                 try { Thread.sleep(2) } catch (e: Throwable) {}
                 continue
+            }
+            var i = 0
+            while (i + 1 < n) {
+                val smp = (buf[i + 1].toInt() shl 8) or (buf[i].toInt() and 0xff)
+                if (smp > 200 || smp < -200) { lastSound = SystemClock.uptimeMillis(); break }
+                i += 8
             }
             pk[0] = 65
             pk[1] = (seq ushr 24).toByte()
@@ -990,7 +998,7 @@ object PairLink {
             forceNext = false
             val id = sx(md?.getString(MediaMetadata.METADATA_KEY_MEDIA_ID) ?: "")
             val ar = sx(md?.getString(MediaMetadata.METADATA_KEY_ARTIST) ?: "")
-            val msg = "SMX|SY|" + myId + "|" + (if (playing) "1" else "0") + "|" + pos + "|" + (if (force) "1" else "0") + "|" + id + "|" + sx(title) + "|" + ar + "|" + (if (Broadcaster.running) "1" else "0")
+            val msg = "SMX|SY|" + myId + "|" + (if (playing) "1" else "0") + "|" + pos + "|" + (if (force) "1" else "0") + "|" + id + "|" + sx(title) + "|" + ar + "|" + (if (Broadcaster.running && (!playing || now - Broadcaster.lastSound < 4000)) "1" else "0")
             for (m in members.values) send(msg, m.ip)
         }
     }
@@ -2387,12 +2395,4 @@ class MainActivity : Activity() {
         say(q, true)
         val s = q.lowercase().trim()
         fun has(r: String) = Regex(r).containsMatchIn(s)
-        val dn = has("baba|bawas|less|reduce|tone down|hina|lower|ibaba|konti na|onti na")
-        fun act(change: () -> String): String {
-            setAuto(false); snapshot(); lastDo = change
-            return change()
-        }
-        val tc = ctl?.transportControls
-        val noCtl = "Hindi ko makontrol ang player ngayon. I-on muna ang song info sa Mixer tab."
-        val r: String = when {
-            has("^(hi|hello|hey|uy|hoy|kumusta|kamusta|musta|good (morning|even
+        val dn = has("baba|bawas|less|reduce|tone down|hina|lower|ibaba|konti
