@@ -7,7 +7,16 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.*
 import android.graphics.drawable.GradientDrawable
+import android.media.AudioDeviceInfo
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioPlaybackCaptureConfiguration
+import android.media.AudioRecord
+import android.media.AudioTrack
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
 import android.media.audiofx.AudioEffect
 import android.media.audiofx.BassBoost
 import android.media.audiofx.DynamicsProcessing
@@ -34,13 +43,14 @@ import android.view.inputmethod.EditorInfo
 import android.widget.*
 import kotlin.math.*
 
-val BG = 0xFF07080D.toInt()
-val GOLD = 0xFFF0C879.toInt()
+val BG = 0xFF05060B.toInt()
+val PINK = 0xFFFF5FA2.toInt()
+val GOLD = 0xFF9D8CFF.toInt()
 val VIO = 0xFF8B7BFF.toInt()
 val CYAN = 0xFF5FD4FF.toInt()
 val TX = 0xFFECEAF4.toInt()
 val MUTED = 0xFF8E8AA6.toInt()
-val DARK = 0xFF1A1205.toInt()
+val DARK = 0xFF0B0A1F.toInt()
 
 object Engine {
     val freqs = DoubleArray(32) { 20.0 * 1000.0.pow(it / 31.0) }
@@ -341,11 +351,239 @@ object Engine {
     }
 }
 
+const val AUDIO_PORT = 47475
+
+object Broadcaster {
+    @Volatile var running = false
+    private var rec: AudioRecord? = null
+    private var mp: MediaProjection? = null
+    private var asock: DatagramSocket? = null
+    private var ctx: Context? = null
+
+    fun start(c: Context, p: MediaProjection) {
+        if (running) return
+        ctx = c
+        try {
+            val cfg = AudioPlaybackCaptureConfiguration.Builder(p)
+                .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                .build()
+            val fmt = AudioFormat.Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setSampleRate(48000)
+                .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
+                .build()
+            val min = AudioRecord.getMinBufferSize(48000, AudioFormat.CHANNEL_IN_STEREO, AudioFormat.ENCODING_PCM_16BIT)
+            val r = AudioRecord.Builder()
+                .setAudioFormat(fmt)
+                .setBufferSizeInBytes(max(min, 9600) * 2)
+                .setAudioPlaybackCaptureConfig(cfg)
+                .build()
+            r.startRecording()
+            rec = r
+            mp = p
+            asock = DatagramSocket()
+            running = true
+            Thread { loop(r) }.start()
+        } catch (e: Throwable) {
+            running = false
+            PairLink.warnMsg("Hindi nagawa ang live: " + (e.message ?: ""))
+        }
+    }
+
+    fun stop() {
+        val was = running
+        running = false
+        try { rec?.stop() } catch (e: Throwable) {}
+        try { rec?.release() } catch (e: Throwable) {}
+        rec = null
+        try { mp?.stop() } catch (e: Throwable) {}
+        mp = null
+        try { asock?.close() } catch (e: Throwable) {}
+        asock = null
+        if (was) {
+            val c = ctx
+            if (c != null) try { c.stopService(Intent(c, CaptureService::class.java)) } catch (e: Throwable) {}
+        }
+    }
+
+    private fun loop(r: AudioRecord) {
+        val buf = ByteArray(960)
+        val pk = ByteArray(965)
+        var seq = 0
+        while (running) {
+            val n = r.read(buf, 0, buf.size)
+            if (n <= 0) {
+                try { Thread.sleep(2) } catch (e: Throwable) {}
+                continue
+            }
+            pk[0] = 65
+            pk[1] = (seq ushr 24).toByte()
+            pk[2] = (seq ushr 16).toByte()
+            pk[3] = (seq ushr 8).toByte()
+            pk[4] = seq.toByte()
+            System.arraycopy(buf, 0, pk, 5, n)
+            seq++
+            val s = asock ?: break
+            for (m in PairLink.members.values) {
+                try { s.send(DatagramPacket(pk, 5 + n, m.ip, AUDIO_PORT)) } catch (e: Throwable) {}
+            }
+        }
+    }
+}
+
+object LivePlayer {
+    @Volatile var active = false
+    private var sock: DatagramSocket? = null
+    private var track: AudioTrack? = null
+    private val q = java.util.concurrent.ConcurrentSkipListMap<Int, ByteArray>()
+    private var focus: AudioFocusRequest? = null
+    private var ctx: Context? = null
+
+    fun start(c: Context) {
+        if (active) return
+        ctx = c
+        try {
+            val s = DatagramSocket(null)
+            s.reuseAddress = true
+            s.bind(InetSocketAddress(AUDIO_PORT))
+            sock = s
+            val min = AudioTrack.getMinBufferSize(48000, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT)
+            val t = AudioTrack.Builder()
+                .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
+                .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT).setSampleRate(48000).setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).build())
+                .setBufferSizeInBytes(max(min, 3840) * 2)
+                .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build()
+            track = t
+            try {
+                val am = c.getSystemService(AudioManager::class.java)
+                val fr = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                    .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
+                    .setOnAudioFocusChangeListener { }
+                    .build()
+                am.requestAudioFocus(fr)
+                focus = fr
+            } catch (e: Throwable) {}
+            q.clear()
+            active = true
+            Thread { recv(s) }.start()
+            Thread { play(t) }.start()
+        } catch (e: Throwable) {
+            active = false
+            PairLink.warnMsg("Hindi ma-play ang live: " + (e.message ?: ""))
+        }
+    }
+
+    fun stop() {
+        if (!active && track == null) return
+        active = false
+        try { sock?.close() } catch (e: Throwable) {}
+        sock = null
+        try { track?.stop() } catch (e: Throwable) {}
+        try { track?.release() } catch (e: Throwable) {}
+        track = null
+        try {
+            val f = focus
+            val c = ctx
+            if (f != null && c != null) c.getSystemService(AudioManager::class.java).abandonAudioFocusRequest(f)
+        } catch (e: Throwable) {}
+        focus = null
+        q.clear()
+    }
+
+    private fun recv(s: DatagramSocket) {
+        val buf = ByteArray(2000)
+        while (active) {
+            try {
+                val pk = DatagramPacket(buf, buf.size)
+                s.receive(pk)
+                if (pk.length > 5 && buf[0].toInt() == 65) {
+                    val seq = ((buf[1].toInt() and 0xff) shl 24) or ((buf[2].toInt() and 0xff) shl 16) or ((buf[3].toInt() and 0xff) shl 8) or (buf[4].toInt() and 0xff)
+                    q[seq] = buf.copyOfRange(5, pk.length)
+                    while (q.size > 220) q.pollFirstEntry()
+                }
+            } catch (e: Throwable) {
+                if (!active) break
+                try { Thread.sleep(20) } catch (x: Throwable) {}
+            }
+        }
+    }
+
+    private fun play(t: AudioTrack) {
+        val sil = ByteArray(960)
+        var started = false
+        var expected = 0
+        while (active) {
+            try {
+                if (!started) {
+                    if (q.size >= 12) { expected = q.firstKey(); t.play(); started = true } else { Thread.sleep(5); continue }
+                }
+                if (q.size > 50) {
+                    expected = q.firstKey() + (q.size - 24)
+                    while (q.isNotEmpty() && q.firstKey() < expected) q.pollFirstEntry()
+                }
+                val pkt = q.remove(expected)
+                if (pkt != null) {
+                    t.write(pkt, 0, pkt.size)
+                    expected++
+                } else if (q.isNotEmpty() && q.firstKey() > expected) {
+                    if (q.firstKey() - expected > 40) expected = q.firstKey()
+                    else if (q.size >= 4) { t.write(sil, 0, sil.size); expected++ }
+                    else Thread.sleep(1)
+                } else {
+                    Thread.sleep(2)
+                }
+            } catch (e: Throwable) {
+                try { Thread.sleep(5) } catch (x: Throwable) {}
+            }
+        }
+    }
+}
+
+class CaptureService : Service() {
+    override fun onBind(i: Intent?): IBinder? = null
+
+    override fun onStartCommand(i: Intent?, f: Int, s: Int): Int {
+        try {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm.createNotificationChannel(NotificationChannel("mix", "Sound Mixer", NotificationManager.IMPORTANCE_LOW))
+            val n = Notification.Builder(this, "mix")
+                .setContentTitle("Sound Mixer LIVE broadcast")
+                .setSmallIcon(android.R.drawable.ic_media_play)
+                .build()
+            if (Build.VERSION.SDK_INT >= 29) startForeground(2, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+            else startForeground(2, n)
+            val code = i?.getIntExtra("code", 0) ?: 0
+            val data = i?.getParcelableExtra<Intent>("data")
+            if (data == null) { stopSelf(); return START_NOT_STICKY }
+            val mp = getSystemService(MediaProjectionManager::class.java).getMediaProjection(code, data)
+            mp.registerCallback(object : MediaProjection.Callback() {
+                override fun onStop() { Broadcaster.stop() }
+            }, Handler(Looper.getMainLooper()))
+            Broadcaster.start(applicationContext, mp)
+        } catch (e: Throwable) {
+            PairLink.warnMsg("Hindi nagawa ang live: " + (e.message ?: ""))
+            stopSelf()
+        }
+        return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        Broadcaster.stop()
+        super.onDestroy()
+    }
+}
+
 class PeerInfo(val id: String, var name: String, var ip: InetAddress, var role: Char) {
     @Volatile var seen = 0L
     @Volatile var owd = 0L
     @Volatile var vol = 50
     @Volatile var lastCtl = 0L
+    @Volatile var lat = 45
+    @Volatile var off = 0
     val eq = FloatArray(5)
 }
 
@@ -367,6 +605,15 @@ object PairLink {
     @Volatile private var warn = ""
     @Volatile private var warnUntil = 0L
     @Volatile private var forceNext = false
+    @Volatile var offsetMs = 0
+    @Volatile var liveIn = false
+    @Volatile var hostTitle = ""
+    @Volatile var hostArtist = ""
+    @Volatile var hostName = ""
+    @Volatile var hostPlaying = false
+    @Volatile private var liveLast = 0L
+    @Volatile var latMs = 45
+    @Volatile private var offsetDirty = true
     private var lastPlaying = false
     private var lastTitle = ""
     private var lastPos = 0L
@@ -388,11 +635,15 @@ object PairLink {
         return "Sumusunod kay " + m.name + " • delay ~" + m.owd + " ms"
     }
 
+    fun warnMsg(m: String) { say(m, 8000) }
+
     private fun say(m: String, ms: Long = 5000) { warn = m; warnUntil = SystemClock.uptimeMillis() + ms }
     private fun sx(t: String): String = t.replace("|", "/").take(80)
 
     fun start(c: Context, r: Char) {
         ctx = c.applicationContext
+        try { offsetMs = c.applicationContext.getSharedPreferences("mix", Context.MODE_PRIVATE).getInt("off", 0) } catch (e: Throwable) {}
+        latMs = estLat()
         if (on && role == r) return
         if (on) stop()
         role = r
@@ -425,6 +676,8 @@ object PairLink {
 
     fun stop() {
         on = false
+        LivePlayer.stop()
+        liveIn = false
         val ms = members.values.toList()
         members.clear(); nearby.clear(); pending.clear()
         h.post {
@@ -456,10 +709,32 @@ object PairLink {
         send("SMX|DEC|" + myId, pi.ip)
     }
 
+    fun setOffset(v: Int) {
+        offsetMs = v.coerceIn(-500, 500)
+        offsetDirty = true
+        try {
+            val ed = ctx?.getSharedPreferences("mix", Context.MODE_PRIVATE)?.edit()
+            if (ed != null) { ed.putInt("off", offsetMs); ed.apply() }
+        } catch (e: Throwable) {}
+    }
+
+    private fun estLat(): Int {
+        val c = ctx ?: return 45
+        return try {
+            val am = c.getSystemService(AudioManager::class.java)
+            var lat = 45
+            for (d in am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
+                if (d.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP) lat = 180
+                else if (lat < 100 && (d.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES || d.type == AudioDeviceInfo.TYPE_WIRED_HEADSET || d.type == AudioDeviceInfo.TYPE_USB_HEADSET)) lat = 25
+            }
+            lat
+        } catch (e: Throwable) { 45 }
+    }
+
     fun control(id: String, kind: String, idx: Int, v: Float) {
         val m = members[id] ?: return
         m.lastCtl = SystemClock.uptimeMillis()
-        if (kind == "V") m.vol = v.toInt() else if (idx >= 0 && idx < 5) m.eq[idx] = v
+        if (kind == "V") m.vol = v.toInt() else if (kind == "O") m.off = v.toInt() else if (idx >= 0 && idx < 5) m.eq[idx] = v
         send("SMX|RC|" + myId + "|" + kind + "|" + idx + "|" + v, m.ip)
     }
 
@@ -483,6 +758,7 @@ object PairLink {
     private fun sendState() {
         val sb = StringBuilder("SMX|DS|" + myId + "|" + localVolPct())
         for (i in 0 until 5) sb.append("|").append(Engine.pairBands[i])
+        sb.append("|").append(latMs).append("|").append(offsetMs)
         val msg = sb.toString()
         for (m in members.values) send(msg, m.ip)
     }
@@ -588,18 +864,20 @@ object PairLink {
                 val rtt = (System.nanoTime() - t0) / 1000000L
                 if (rtt >= 0L && rtt <= 2000L) m.owd = if (m.owd == 0L) rtt / 2 else (m.owd * 3 + rtt / 2) / 4
             }
-            "SY" -> if (role == 'C') onSync(m, p)
+            "SY" -> if (role == 'C') { onLive(m, p); if (!liveIn) onSync(m, p) }
             "RC" -> {
                 val kind = if (p.size > 3) p[3] else ""
                 val idx = (if (p.size > 4) p[4] else "0").toIntOrNull() ?: 0
                 val v = (if (p.size > 5) p[5] else "0").toFloatOrNull() ?: return
-                if (kind == "V") setVol(v) else if (kind == "E" && idx >= 0 && idx < 5) Engine.setPair(idx, v)
+                if (kind == "V") setVol(v) else if (kind == "O") setOffset(v.toInt()) else if (kind == "E" && idx >= 0 && idx < 5) Engine.setPair(idx, v)
                 sendState()
             }
             "DS" -> {
                 if (SystemClock.uptimeMillis() - m.lastCtl > 1500) {
                     m.vol = (if (p.size > 3) p[3] else "50").toIntOrNull() ?: 50
                     for (i in 0 until 5) m.eq[i] = (if (p.size > 4 + i) p[4 + i] else "0").toFloatOrNull() ?: 0f
+                    m.lat = (if (p.size > 9) p[9] else "45").toIntOrNull() ?: 45
+                    m.off = (if (p.size > 10) p[10] else "0").toIntOrNull() ?: 0
                 }
             }
         }
@@ -620,6 +898,20 @@ object PairLink {
         return pos
     }
 
+    private fun onLive(m: PeerInfo, p: List<String>) {
+        fun f(i: Int) = if (p.size > i) p[i] else ""
+        hostName = m.name
+        hostTitle = f(7)
+        hostArtist = f(8)
+        hostPlaying = f(3) == "1"
+        val live = f(9) == "1"
+        if (live) {
+            liveLast = SystemClock.uptimeMillis()
+            if (!LivePlayer.active) { val c = ctx; if (c != null) LivePlayer.start(c) }
+        }
+        liveIn = live && LivePlayer.active
+    }
+
     // Connector: follow the host
     private fun onSync(host: PeerInfo, p: List<String>) {
         fun f(i: Int) = if (p.size > i) p[i] else ""
@@ -627,14 +919,14 @@ object PairLink {
         val tc = c.transportControls
         val hPlaying = f(3) == "1"
         val hPos = f(4).toLongOrNull() ?: 0L
-        val force = f(5) == "1"
+        val force = f(5) == "1" || offsetDirty
         val mediaId = f(6)
         val title = f(7)
         val artist = f(8)
         val now = SystemClock.uptimeMillis()
         val mine = c.metadata?.getString(MediaMetadata.METADATA_KEY_TITLE) ?: ""
         val playing = c.playbackState?.state == PlaybackState.STATE_PLAYING
-        val want = hPos + (if (hPlaying) host.owd else 0L)
+        val want = hPos + (if (hPlaying) host.owd + (latMs - host.lat) + offsetMs else 0L)
         if (title.isNotEmpty() && mine != title) {
             if (now - lastSwitch > 7000) {
                 lastSwitch = now
@@ -650,10 +942,11 @@ object PairLink {
         if (hPlaying != playing) {
             if (hPlaying) { tc.play(); tc.seekTo(max(0L, want)) } else { tc.pause(); tc.seekTo(max(0L, hPos)) }
         } else if (hPlaying) {
-            if (abs(localPos(c) - want) > 200 && (force || now - lastCorr > 4000)) {
+            if (abs(localPos(c) - want) > 120 && (force || now - lastCorr > 3000)) {
                 lastCorr = now
                 tc.seekTo(max(0L, want))
             }
+            offsetDirty = false
         } else if (force) {
             tc.seekTo(max(0L, hPos))
         }
@@ -673,6 +966,8 @@ object PairLink {
             if (now - m.seen > 7000) { members.remove(m.id); say("Naputol ang koneksyon kay " + m.name, 5000) }
         }
         if (tick % 5 == 0) for (m in members.values) send("SMX|PING|" + myId + "|" + System.nanoTime(), m.ip)
+        if (role == 'C' && LivePlayer.active && SystemClock.uptimeMillis() - liveLast > 6000) { LivePlayer.stop(); liveIn = false }
+        if (tick % 10 == 1) latMs = estLat()
         if (tick % 4 == 0 && members.isNotEmpty()) sendState()
         try { if (role == 'H') hostPoll(now) else connPoll(now) } catch (e: Throwable) {}
         h.postDelayed({ loop(g) }, 300)
@@ -695,7 +990,7 @@ object PairLink {
             forceNext = false
             val id = sx(md?.getString(MediaMetadata.METADATA_KEY_MEDIA_ID) ?: "")
             val ar = sx(md?.getString(MediaMetadata.METADATA_KEY_ARTIST) ?: "")
-            val msg = "SMX|SY|" + myId + "|" + (if (playing) "1" else "0") + "|" + pos + "|" + (if (force) "1" else "0") + "|" + id + "|" + sx(title) + "|" + ar
+            val msg = "SMX|SY|" + myId + "|" + (if (playing) "1" else "0") + "|" + pos + "|" + (if (force) "1" else "0") + "|" + id + "|" + sx(title) + "|" + ar + "|" + (if (Broadcaster.running) "1" else "0")
             for (m in members.values) send(msg, m.ip)
         }
     }
@@ -762,6 +1057,9 @@ class KnobView(c: Context, private val def: Float, private val fmt: (Float) -> S
     private val p = Paint(Paint.ANTI_ALIAS_FLAG)
     private val oval = RectF()
     var sizeDp = 132
+    private var lastStep = -1
+    private var sg: SweepGradient? = null
+    private var bodyG: RadialGradient? = null
     var dragging = false
     private var dv = def
     private var x0 = 0f
@@ -779,31 +1077,61 @@ class KnobView(c: Context, private val def: Float, private val fmt: (Float) -> S
         setMeasuredDimension(s, s)
     }
 
+    override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
+        val cx = w / 2f
+        val cy = h / 2f
+        val g = SweepGradient(cx, cy, intArrayOf(CYAN, VIO, PINK, PINK), floatArrayOf(0f, 0.4f, 0.75f, 1f))
+        val m = Matrix()
+        m.setRotate(135f, cx, cy)
+        g.setLocalMatrix(m)
+        sg = g
+        bodyG = RadialGradient(cx, cy * 0.8f, w / 2f, intArrayOf(0xFF2B2760.toInt(), 0xFF0D0C22.toInt()), null, Shader.TileMode.CLAMP)
+    }
+
     override fun onDraw(cv: Canvas) {
         if (abs(v - dv) > 0.002f) { dv += (v - dv) * 0.35f; postInvalidateOnAnimation() } else dv = v
         val cx = width / 2f
         val cy = height / 2f
         val r = width / 2f - 8 * d
         oval.set(cx - r, cy - r, cx + r, cy + r)
+        p.shader = null
         p.style = Paint.Style.STROKE
-        p.strokeWidth = 6 * d
         p.strokeCap = Paint.Cap.ROUND
-        p.color = 0x22FFFFFF
+        p.strokeWidth = 6 * d
+        p.color = 0x1FFFFFFF
         cv.drawArc(oval, 135f, 270f, false, p)
-        p.color = GOLD
-        cv.drawArc(oval, 135f, 270f * dv, false, p)
+        if (dv > 0.005f) {
+            p.shader = sg
+            p.strokeWidth = 16 * d
+            p.alpha = 40
+            cv.drawArc(oval, 135f, 270f * dv, false, p)
+            p.strokeWidth = 10 * d
+            p.alpha = 80
+            cv.drawArc(oval, 135f, 270f * dv, false, p)
+            p.strokeWidth = 6 * d
+            p.alpha = 255
+            cv.drawArc(oval, 135f, 270f * dv, false, p)
+            p.shader = null
+        }
         p.style = Paint.Style.FILL
-        p.color = 0xFF1B1930.toInt()
-        cv.drawCircle(cx, cy, r * 0.78f, p)
-        val a = Math.toRadians((135 + 270 * dv).toDouble())
+        p.shader = bodyG
+        cv.drawCircle(cx, cy, r * 0.74f, p)
+        p.shader = null
         p.style = Paint.Style.STROKE
-        p.strokeWidth = 4 * d
-        p.color = GOLD
-        cv.drawLine(cx + (cos(a) * r * 0.5).toFloat(), cy + (sin(a) * r * 0.5).toFloat(),
-            cx + (cos(a) * r * 0.72).toFloat(), cy + (sin(a) * r * 0.72).toFloat(), p)
+        p.strokeWidth = 1.2f * d
+        p.color = 0x33FFFFFF
+        cv.drawCircle(cx, cy, r * 0.74f, p)
+        val a = Math.toRadians((135 + 270 * dv).toDouble())
+        val tx = cx + (cos(a) * r * 0.58).toFloat()
+        val ty = cy + (sin(a) * r * 0.58).toFloat()
         p.style = Paint.Style.FILL
+        p.color = 0x55FFFFFF
+        cv.drawCircle(tx, ty, 6 * d, p)
+        p.color = Color.WHITE
+        cv.drawCircle(tx, ty, 3.2f * d, p)
         p.color = TX
-        p.textSize = 17 * d * sizeDp / 132f
+        p.typeface = Typeface.DEFAULT_BOLD
+        p.textSize = 16 * d * sizeDp / 132f
         p.textAlign = Paint.Align.CENTER
         cv.drawText(fmt(v), cx, cy + 6 * d, p)
     }
@@ -818,6 +1146,8 @@ class KnobView(c: Context, private val def: Float, private val fmt: (Float) -> S
                 val dv = ((y0 - e.y) + (e.x - x0)) / (200 * d)
                 if (abs(dv) > 0.02f) moved = true
                 v = (v0 + dv).coerceIn(0f, 1f)
+                val stp = (v * 20).toInt()
+                if (stp != lastStep) { lastStep = stp; performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK) }
                 cb(v); invalidate()
             }
             MotionEvent.ACTION_CANCEL -> dragging = false
@@ -836,22 +1166,36 @@ class KnobView(c: Context, private val def: Float, private val fmt: (Float) -> S
 class SpectrumView(c: Context) : View(c) {
     private val d = c.resources.displayMetrics.density
     private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val p2 = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val pp = Paint(Paint.ANTI_ALIAS_FLAG)
     private val disp = FloatArray(32)
+    private val peak = FloatArray(32)
+    private var base = 0f
 
     override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
-        p.shader = LinearGradient(0f, h.toFloat(), 0f, 0f, intArrayOf(CYAN, VIO, GOLD), floatArrayOf(0f, 0.6f, 1f), Shader.TileMode.CLAMP)
+        base = h * 0.64f
+        p.shader = LinearGradient(0f, base, 0f, 0f, intArrayOf(CYAN, VIO, PINK), floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP)
+        p2.shader = LinearGradient(0f, base, 0f, h.toFloat(), 0x66FFFFFF, 0x00FFFFFF, Shader.TileMode.CLAMP)
+        pp.color = 0xCCFFFFFF.toInt()
     }
 
     override fun onDraw(cv: Canvas) {
-        val w = width.toFloat()
-        val h = height.toFloat()
-        val bw = w / 32
+        val bw = width / 32f
+        val up = base - 8 * d
+        val dn = height - base - 4 * d
+        val rr = bw * 0.3f
         for (i in 0 until 32) {
             val db = 20 * log10(Engine.level[i] + 0.05f)
             val tgt = ((db + 10) / 50f).coerceIn(0f, 1f)
             disp[i] += (tgt - disp[i]) * (if (tgt > disp[i]) 0.5f else 0.14f)
-            val bh = max(3 * d, disp[i] * (h - 8 * d))
-            cv.drawRoundRect(i * bw + bw * 0.15f, h - bh, i * bw + bw * 0.85f, h, bw * 0.2f, bw * 0.2f, p)
+            if (disp[i] > peak[i]) peak[i] = disp[i] else peak[i] = max(0f, peak[i] - 0.006f)
+            val bh = max(3 * d, disp[i] * up)
+            val x0 = i * bw + bw * 0.18f
+            val x1 = i * bw + bw * 0.82f
+            cv.drawRoundRect(x0, base - bh, x1, base, rr, rr, p)
+            cv.drawRoundRect(x0, base + 3 * d, x1, base + 3 * d + min(dn, bh * 0.5f), rr, rr, p2)
+            val py = base - max(bh, peak[i] * up) - 5 * d
+            cv.drawRoundRect(x0, py, x1, py + 2.5f * d, rr, rr, pp)
         }
     }
 }
@@ -896,6 +1240,12 @@ class EqView(c: Context, private val rows: Int, private val onUser: () -> Unit) 
     private val per = 32 / rows
     private var act = -1
     private val shown = FloatArray(32)
+    private var gs: LinearGradient? = null
+    private val gm = Matrix()
+
+    override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
+        gs = LinearGradient(0f, 0f, 0f, h / rows.toFloat(), intArrayOf(PINK, VIO, CYAN), null, Shader.TileMode.CLAMP)
+    }
     private val labs = Array(32) { i ->
         val f = Engine.freqs[i]
         if (f < 1000) f.roundToInt().toString() else if (f < 10000) String.format("%.1fk", f / 1000) else (f / 1000).roundToInt().toString() + "k"
@@ -932,11 +1282,16 @@ class EqView(c: Context, private val rows: Int, private val onUser: () -> Unit) 
                 p.color = 0x22FFFFFF
                 cv.drawLine(cx, y0, cx, y1, p)
                 val y = y0 + (12 - shown[i]) / 24f * (y1 - y0)
-                p.color = CYAN
+                val g2 = gs
+                if (g2 != null) { gm.setTranslate(0f, row * height / rows.toFloat()); g2.setLocalMatrix(gm); p.shader = g2 } else p.color = CYAN
+                p.strokeWidth = 5 * d
                 cv.drawLine(cx, yc, cx, y, p)
+                p.shader = null
                 p.style = Paint.Style.FILL
+                p.color = 0x44FFFFFF
+                cv.drawCircle(cx, y, hw * 1.35f, p)
                 p.color = TX
-                cv.drawRoundRect(cx - hw, y - 4 * d, cx + hw, y + 4 * d, 4 * d, 4 * d, p)
+                cv.drawCircle(cx, y, hw * 0.8f, p)
                 p.color = MUTED
                 p.textSize = 9 * d
                 p.textAlign = Paint.Align.CENTER
@@ -1023,6 +1378,8 @@ class Band5View(c: Context, private val vals: FloatArray, private val onUser: (I
             p.color = RAINBOW[i]
             cv.drawLine(cx, yc, cx, y, p)
             p.style = Paint.Style.FILL
+            p.color = (RAINBOW[i] and 0x00FFFFFF) or 0x44000000
+            cv.drawCircle(cx, y, 15 * d, p)
             p.color = TX
             cv.drawCircle(cx, y, 9 * d, p)
             p.color = RAINBOW[i]
@@ -1073,6 +1430,10 @@ class MainActivity : Activity() {
     private var pairStTv: TextView? = null
     private var popup: AlertDialog? = null
     private var lastPairOn = false
+    private lateinit var liveTv: TextView
+    private lateinit var ctrRow: LinearLayout
+    private var askedLive = false
+    private var emptyAt = 0L
     private var lastE = 0L
     private var lastAtt = 0L
     private lateinit var kVol: KnobView
@@ -1140,6 +1501,11 @@ class MainActivity : Activity() {
             if (!paired && tab == 3) show(0)
             if (tab == 3) refreshPairPage()
             checkIncoming()
+            if (PairLink.on && PairLink.role == 'H' && PairLink.members.isNotEmpty() && !Broadcaster.running && !askedLive) { askedLive = true; startLive() }
+            if (PairLink.members.isEmpty()) {
+                askedLive = false
+                if (Broadcaster.running) { if (emptyAt == 0L) emptyAt = SystemClock.uptimeMillis() else if (SystemClock.uptimeMillis() - emptyAt > 8000) { Broadcaster.stop(); emptyAt = 0L } }
+            } else emptyAt = 0L
             ui.postDelayed(this, 250)
         }
     }
@@ -1165,7 +1531,13 @@ class MainActivity : Activity() {
     }
     private fun bg(col: Int, r: Int): GradientDrawable {
         val g = GradientDrawable()
-        g.setColor(col); g.cornerRadius = r * d
+        g.cornerRadius = r * d
+        val red = 0xFFFF8A8A.toInt()
+        if (col == GOLD) { g.setOrientation(GradientDrawable.Orientation.LEFT_RIGHT); g.setColors(intArrayOf(GOLD, CYAN)) }
+        else if (col == CYAN) { g.setOrientation(GradientDrawable.Orientation.LEFT_RIGHT); g.setColors(intArrayOf(CYAN, 0xFF7CF5C8.toInt())) }
+        else if (col == red) { g.setOrientation(GradientDrawable.Orientation.LEFT_RIGHT); g.setColors(intArrayOf(red, PINK)) }
+        else g.setColor(col)
+        if ((col ushr 24) < 0xC0) g.setStroke(dp(1), 0x26FFFFFF)
         return g
     }
     private fun lp(w: Int, h: Int, wt: Float = 0f) = LinearLayout.LayoutParams(w, h, wt)
@@ -1215,7 +1587,7 @@ class MainActivity : Activity() {
         for (pg in pages) frame.addView(pg, FrameLayout.LayoutParams(-1, -1))
         val nav = LinearLayout(this)
         nav.orientation = if (land) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
-        nav.setBackgroundColor(0xCC0C0D14.toInt())
+        nav.background = bg(0xB30C0D1E.toInt(), 26)
         nav.setPadding(dp(8), dp(6), dp(8), dp(8))
         val names = arrayOf("Mixer", "Equalizer", "AI", "Pair")
         tabs = Array(4) { i ->
@@ -1228,11 +1600,15 @@ class MainActivity : Activity() {
         }
         for (t in tabs) nav.addView(t, if (land) lp(-1, 0, 1f) else lp(0, -2, 1f))
         if (land) {
-            root.addView(nav, lp(dp(104), -1))
+            val nl = lp(dp(104), -1)
+            nl.setMargins(dp(10), dp(10), 0, dp(10))
+            root.addView(nav, nl)
             root.addView(frame, lp(0, -1, 1f))
         } else {
             root.addView(frame, lp(-1, 0, 1f))
-            root.addView(nav, lp(-1, -2))
+            val nl = lp(-1, -2)
+            nl.setMargins(dp(14), 0, dp(14), dp(12))
+            root.addView(nav, nl)
         }
         val stack = FrameLayout(this)
         stack.setBackgroundColor(BG)
@@ -1257,16 +1633,23 @@ class MainActivity : Activity() {
         tab = i
         for (k in 0..3) {
             pages[k].visibility = if (k == i) View.VISIBLE else View.GONE
-            tabs[k].setTextColor(if (k == i) GOLD else MUTED)
-            tabs[k].background = if (k == i) bg(0x1AF0C879, 14) else null
+            tabs[k].setTextColor(if (k == i) DARK else MUTED)
+            tabs[k].background = if (k == i) (if (k == 3) bg(0x40FFFFFF, 20) else bg(GOLD, 20)) else null
         }
+        val pgi = pages[i]
+        pgi.alpha = 0f
+        pgi.translationY = dp(14).toFloat()
+        pgi.animate().alpha(1f).translationY(0f).setDuration(240).start()
         if (i == 3) refreshPairPage()
     }
 
     private fun mixerPage(): View {
         val hdr = LinearLayout(this)
         hdr.gravity = Gravity.CENTER_VERTICAL
-        hdr.addView(tv("Sound Mixer", if (land) 18f else 24f, GOLD), lp(0, -2, 1f))
+        val ttl = tv("SOUND MIXER", if (land) 14f else 18f, TX)
+        ttl.typeface = Typeface.DEFAULT_BOLD
+        ttl.letterSpacing = 0.14f
+        hdr.addView(ttl, lp(0, -2, 1f))
         pairTv = tv("PAIR", 13f, TX)
         pairTv.gravity = Gravity.CENTER
         pairTv.setPadding(dp(12), dp(8), dp(12), dp(8))
@@ -1292,7 +1675,7 @@ class MainActivity : Activity() {
         val pl = lp(-1, -2)
         pl.bottomMargin = dp(8)
         spec = SpectrumView(this)
-        spec.background = bg(0x38000000, 20)
+        spec.background = bg(0x40080A18, 20)
         kB = KnobView(this, 0f, { "${(it * 100).roundToInt()}%" }) { Engine.bass = it; Engine.requestApply() }
         kV = KnobView(this, 0.5f, { "${((it - 0.5f) * 24).roundToInt()} dB" }) { Engine.gainDb = (it - 0.5f) * 24f; Engine.requestApply() }
         kVol = KnobView(this, 0.5f, { "${(it * 100).roundToInt()}%" }) {
@@ -1373,7 +1756,7 @@ class MainActivity : Activity() {
     private fun mediaCard(): View {
         val card = LinearLayout(this)
         card.orientation = LinearLayout.VERTICAL
-        card.background = bg(0x38000000, 20)
+        card.background = bg(0x40080A18, 20)
         card.setPadding(dp(10), dp(10), dp(10), dp(10))
         allowTv = tv("Payagan ang song info (Notification access)", 13f, DARK)
         allowTv.gravity = Gravity.CENTER
@@ -1384,6 +1767,10 @@ class MainActivity : Activity() {
         val al = lp(-1, -2)
         al.bottomMargin = dp(10)
         card.addView(allowTv, al)
+        liveTv = tv("", 12f, 0xFFFF5C5C.toInt())
+        liveTv.visibility = View.GONE
+        liveTv.setPadding(0, 0, 0, dp(6))
+        card.addView(liveTv)
         val top = LinearLayout(this)
         top.gravity = Gravity.CENTER_VERTICAL
         artIv = ImageView(this)
@@ -1429,6 +1816,7 @@ class MainActivity : Activity() {
             return b
         }
         val ctr = LinearLayout(this)
+        ctrRow = ctr
         ctr.addView(btn("|◀") { ctl?.transportControls?.skipToPrevious() }, lp(0, -2, 1f))
         playTv = btn("▶") {
             if (ctl?.playbackState?.state == PlaybackState.STATE_PLAYING) ctl?.transportControls?.pause() else ctl?.transportControls?.play()
@@ -1465,6 +1853,21 @@ class MainActivity : Activity() {
 
     private fun updateMedia() {
         val now = SystemClock.uptimeMillis()
+        val liveIn = PairLink.liveIn
+        val liveOut = Broadcaster.running
+        liveTv.visibility = if (liveIn || liveOut) View.VISIBLE else View.GONE
+        if (liveIn) setT(liveTv, "● LIVE  •  broadcast mula sa Host: " + PairLink.hostName)
+        else if (liveOut) setT(liveTv, "● LIVE  •  nag-bo-broadcast sa " + PairLink.members.size + " device")
+        ctrRow.visibility = if (liveIn) View.GONE else View.VISIBLE
+        seekBar.visibility = if (liveIn) View.GONE else View.VISIBLE
+        if (liveIn) {
+            setT(songTv, if (PairLink.hostTitle.isEmpty()) "Naghihintay ng tunog…" else PairLink.hostTitle)
+            setT(artistTv, PairLink.hostArtist)
+            setT(timeTv, "LIVE")
+            if (artKey != "") { artIv.setImageDrawable(null); setBg(null); artKey = "" }
+            setStandby(true)
+            return
+        }
         if (now - lastPoll > 1000) {
             lastPoll = now
             try {
@@ -1543,7 +1946,7 @@ class MainActivity : Activity() {
         mA.setOnClickListener { setAuto(true) }
         eqSt = tv("", 13f, MUTED)
         eqv = EqView(this, if (land) 1 else 2) { if (Engine.auto) setAuto(false) }
-        eqv.background = bg(0x38000000, 20)
+        eqv.background = bg(0x40080A18, 20)
         val rs = tv("Reset mixer", 15f, TX)
         rs.gravity = Gravity.CENTER
         rs.background = bg(0x1AFFFFFF, 14)
@@ -1699,6 +2102,20 @@ class MainActivity : Activity() {
             val sub = tv("Volume at 5-band mixer ng bawat nakakonektang device.", 12f, MUTED)
             sub.setPadding(0, dp(2), 0, dp(10))
             pairPageBody.addView(sub)
+            if (PairLink.role == 'H') {
+                val lb = tv("", 14f, DARK)
+                lb.gravity = Gravity.CENTER
+                lb.setPadding(0, dp(12), 0, dp(12))
+                lb.setOnClickListener { if (Broadcaster.running) Broadcaster.stop() else startLive() }
+                val ll = lp(-1, -2)
+                ll.bottomMargin = dp(12)
+                pairPageBody.addView(lb, ll)
+                pairRefs.add {
+                    val on = Broadcaster.running
+                    val t = if (on) "● LIVE ON — i-tap para i-stop" else "I-start ang Live broadcast"
+                    if (lb.text.toString() != t) { lb.text = t; lb.background = bg(if (on) 0xFFFF5C5C.toInt() else GOLD, 14) }
+                }
+            }
             pairPageBody.addView(deviceCard("Ikaw • " + Build.MODEL, null))
             for (m in mem) pairPageBody.addView(deviceCard(m.name, m))
         }
@@ -1708,7 +2125,7 @@ class MainActivity : Activity() {
     private fun deviceCard(title: String, m: PeerInfo?): View {
         val card = LinearLayout(this)
         card.orientation = LinearLayout.VERTICAL
-        card.background = bg(0x38000000, 20)
+        card.background = bg(0x40080A18, 20)
         card.setPadding(dp(12), 0, dp(12), dp(10))
         val strip = View(this)
         val gd = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, RAINBOW)
@@ -1741,6 +2158,45 @@ class MainActivity : Activity() {
         })
         vr.addView(sb, lp(0, -2, 1f))
         card.addView(vr)
+        val showSync = if (m == null) PairLink.role == 'C' else m.role == 'C'
+        if (showSync) {
+            val sr = LinearLayout(this)
+            sr.gravity = Gravity.CENTER_VERTICAL
+            sr.addView(tv("Sync", 13f, MUTED), lp(dp(64), -2))
+            val ssb = SeekBar(this)
+            ssb.max = 1000
+            ssb.progressTintList = ColorStateList.valueOf(GOLD)
+            ssb.thumbTintList = ColorStateList.valueOf(GOLD)
+            val vt = tv("0 ms", 12f, GOLD)
+            vt.gravity = Gravity.END
+            var dragS = false
+            ssb.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(s: SeekBar?, pr: Int, user: Boolean) {
+                    if (!user) return
+                    val o = pr - 500
+                    vt.text = (if (o > 0) "+" else "") + o + " ms"
+                    if (m == null) PairLink.setOffset(o) else PairLink.control(m.id, "O", 0, o.toFloat())
+                }
+                override fun onStartTrackingTouch(s: SeekBar?) { dragS = true }
+                override fun onStopTrackingTouch(s: SeekBar?) { dragS = false }
+            })
+            vt.setOnClickListener { if (m == null) PairLink.setOffset(0) else PairLink.control(m.id, "O", 0, 0f) }
+            sr.addView(ssb, lp(0, -2, 1f))
+            sr.addView(vt, lp(dp(70), -2))
+            card.addView(sr)
+            val info = tv("", 11f, MUTED)
+            card.addView(info)
+            pairRefs.add {
+                val o = if (m == null) PairLink.offsetMs else m.off
+                val lat = if (m == null) PairLink.latMs else m.lat
+                if (!dragS) {
+                    if (ssb.progress != o + 500) ssb.progress = o + 500
+                    vt.text = (if (o > 0) "+" else "") + o + " ms"
+                }
+                val txt = "Auto latency ~" + lat + " ms. Itaas ang Sync kung huli ang tunog ng device na ito."
+                if (info.text.toString() != txt) info.text = txt
+            }
+        }
         val vals = if (m == null) Engine.pairBands else m.eq
         val bv = Band5View(this, vals) { i, v -> if (m == null) Engine.setPair(i, v) else PairLink.control(m.id, "E", i, v) }
         card.addView(bv, lp(-1, -2))
@@ -1755,6 +2211,27 @@ class MainActivity : Activity() {
         cl.bottomMargin = dp(12)
         card.layoutParams = cl
         return card
+    }
+
+    private fun startLive() {
+        if (Build.VERSION.SDK_INT < 29) {
+            Toast.makeText(this, "Kailangan ng Android 10 pataas para sa Live.", Toast.LENGTH_LONG).show()
+            return
+        }
+        val mpm = getSystemService(MediaProjectionManager::class.java)
+        startActivityForResult(mpm.createScreenCaptureIntent(), 77)
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == 77) {
+            if (resultCode == RESULT_OK && data != null) {
+                val i = Intent(this, CaptureService::class.java)
+                i.putExtra("code", resultCode)
+                i.putExtra("data", data)
+                startForegroundService(i)
+            } else Toast.makeText(this, "Hindi pinayagan ang audio capture.", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun checkIncoming() {
@@ -1918,61 +2395,4 @@ class MainActivity : Activity() {
         val tc = ctl?.transportControls
         val noCtl = "Hindi ko makontrol ang player ngayon. I-on muna ang song info sa Mixer tab."
         val r: String = when {
-            has("^(hi|hello|hey|uy|hoy|kumusta|kamusta|musta|good (morning|evening|afternoon)|magandang)") ->
-                pick("Uy! Ano ang pakikinggan natin ngayon?", "Hello! Handa na ang mixer. Ano ang tugtog mo?", "Hey, kumusta! Sabihin mo lang kung may gusto kang baguhin sa tunog.")
-            has("salamat|thanks|thank you|tenkyu|\\bty\\b") ->
-                pick("Walang anuman! Sabihin mo lang kung may gusto ka pang baguhin.", "Sige lang, enjoy ang tugtog!", "Anytime! Nandito lang ako.")
-            has("sino ka|ano ka|who are you|pangalan mo") ->
-                "Ako ang mix assistant ng Sound Mixer. Ako ang gumagalaw ng EQ, bass at volume para sa iyo. Hindi ako totoong AI model na nasa internet, pero marunong akong makipag-kwentuhan tungkol sa tunog."
-            has("ano.*(kaya|pwede) mo|help|tulong|paano gamitin") ->
-                "Kaya kong ayusin ang bass, vocals, init sa tenga, at putik. Kaya ko ring mag-next, pause, at i-analyze ang tunog. Subukan mo: “ang sakit sa tenga”, “linawin ang boses”, “taasan ang bass”, o “gawin mong party”."
-            has("joke|biro|patawa") ->
-                pick("Bakit hindi nagkita ang bass at treble? Kasi lagi silang nasa magkabilang dulo ng EQ!", "Ano ang paboritong pagkain ng speaker? Bass-ta!", "Bakit kinakabahan ang mic? Kasi lagi siyang pinapa-check, check, one two.")
-            has("ano.*(tumutugtog|pinapatugtog|nagpe-play|kanta|tugtog)|what.*playing") -> {
-                val md = ctl?.metadata
-                val ti = md?.getString(MediaMetadata.METADATA_KEY_TITLE)
-                if (ti == null) "Wala akong nakikitang tumutugtog. Baka kailangan pang i-on ang song info sa Mixer tab."
-                else "Ngayon: " + ti + (md.getString(MediaMetadata.METADATA_KEY_ARTIST)?.let { " – " + it } ?: "")
-            }
-            has("undo|ibalik|balik mo|bawiin|bawi ") ->
-                if (hasSnap) { restore(); "Ibinalik ko na sa dati." } else "Wala pa akong nababago, kaya wala pang maibabalik."
-            has("^(ulit|again|mas pa|pa more|more|konti pa|dagdagan pa)") ->
-                lastDo?.let { it() } ?: "Wala pa akong nagagawang pagbabago. Sabihin mo muna kung ano ang gusto mo."
-            has("mixer.*(off|patay)|(off|patay).*mixer|bypass|normal na tunog") -> { setPower(false); "Naka-OFF na ang mixer. Normal na ang tunog ngayon." }
-            has("mixer.*\\bon\\b|buksan.*mixer|i-on.*mixer") -> { setPower(true); "Naka-ON na ulit ang mixer." }
-            has("\\bpair\\b|ipares|kapares|ipareha") -> {
-                if (has("off|patay|tigil|stop|alis|disconnect")) { PairLink.stop(); "Pinatay ko na ang pair mode." }
-                else { showPairDialog(); "Binuksan ko ang Pair window. Piliin kung Host o Connector, i-on, at pumili ng device." }
-            }
-            has("\\b(next|skip)\\b|susunod") -> if (tc == null) noCtl else { tc.skipToNext(); "Sige, susunod na kanta." }
-            has("\\b(prev|previous)\\b|nakaraan|dating kanta") -> if (tc == null) noCtl else { tc.skipToPrevious(); "Balik sa nakaraang kanta." }
-            has("\\bpause\\b|tigil|hinto|\\bstop\\b|patayin") -> if (tc == null) noCtl else { tc.pause(); "Naka-pause na." }
-            has("\\bplay\\b|ituloy|simulan|patugtugin") -> if (tc == null) noCtl else { tc.play(); "Tuloy ang tugtog!" }
-            has("pagod|stress|lungkot|malungkot|antok|badtrip|bad trip|\\bsad\\b|chill|relax") ->
-                act { bump(2500.0, 12000.0, -2f); bump(60.0, 200.0, 1.5f); "Medyo mabigat ang araw, ano? Ginawa kong mas malambot at mainit ang tunog para mas relax." }
-            has("masaya|happy|party|gala|sayaw|gym|workout") ->
-                act { kB.set(0.5f); bump(6000.0, 20000.0, 2f); "Game! Dinagdagan ko ang bass at liwanag ng tunog para mas masigla." }
-            has("ganda|galing|ayos na|ok na|okay na|perfect|sarap|panalo|solid") ->
-                pick("Ayos! Masaya ako na swak na sa tenga mo.", "Nice! Sabihin mo lang kung gusto mo pang i-tweak.", "Solid! Enjoy ang tugtog.")
-            has("pangit|panget|di maganda|hindi maganda|sira|basag") ->
-                "Sorry, ayusin natin. Mas gusto mo ba ng mas malinaw na boses, mas malakas na bass, o i-on ko ang Auto?"
-            has("reset|flat|zero") -> { setAuto(false); Engine.reset(); kB.set(0f); kV.set(0.5f); "Na-reset ko na ang lahat: flat ang 32 bands, 0% bass, 0 dB gain." }
-            has("\\bauto\\b") -> { setAuto(true); "Auto mode ON. Babantayan ko ang tunog at aayusin kapag may putik, init, o boomy na bass." }
-            has("manual") -> { setAuto(false); "Manual mode na. Ikaw na ang hahawak ng bands." }
-            has("analy|report|check|kumusta ang tunog|ayos ba|ano.*tunog") -> report()
-            has("surround|3d|spacious|malawak|lawak") -> act { kSur.set(kSur.v + if (dn) -0.25f else 0.3f); if (dn) "Binawasan ko ang Surround." else "Dinagdagan ko ang Surround. Mas gumagana ito sa headphones." }
-            has("bass") -> act { kB.set(kB.v + if (dn) -0.2f else 0.2f); if (dn) "Binawasan ko ang Bass Booster." else "Dinagdagan ko ang Bass Booster. Kapag umuugong na, sabihin mo lang." }
-            has("putik|muddy|mud|malabo|bugbog|ugong") -> act { bump(150.0, 500.0, -4f); "Binawasan ko ang 150–500 Hz para mawala ang putik." }
-            has("init|harsh|matalim|sharp|sibilan|masakit|sakit.*tenga") -> act { bump(2500.0, 8000.0, -4f); "Binawasan ko ang 2.5–8 kHz para hindi na masakit sa tenga." }
-            has("vocal|boses|vox|malinaw|clear|linaw") -> act { bump(200.0, 500.0, -2f); bump(1500.0, 4500.0, 3f); "Nilinis ko ang low-mids at itinaas ang 1.5–4.5 kHz para lumabas ang boses." }
-            has("treble|bright|high|liwanag|crisp") -> act { bump(6000.0, 20000.0, if (dn) -3f else 3f); if (dn) "Binawasan ko ang treble." else "Itinaas ko ang treble para mas maliwanag." }
-            has("loud|lakas|volume|louder|hina|quiet") -> act { kV.set(kV.v + if (dn) -0.1f else 0.1f); if (dn) "Binabaan ko ang Volume Gain." else "Itinaas ko ang Volume Gain." }
-            else -> pick(
-                "Hehe, hindi ko sigurado ang ibig mong sabihin. Sabihin mo kung ano ang naririnig mo: masakit sa tenga, mahina ang boses, o may putik?",
-                "Medyo nawala ako doon. Subukan mo: “linawin ang boses”, “taasan ang bass”, o “gawin mong chill”.",
-                "Di ko pa gets, pero kaya kong ayusin ang tunog. Ano ang gusto mong marinig?"
-            )
-        }
-        ui.postDelayed({ say(r, false) }, 350)
-    }
-}
+            has("^(hi|hello|hey|uy|hoy|kumusta|kamusta|musta|good (morning|even
