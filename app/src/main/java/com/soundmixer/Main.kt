@@ -2395,4 +2395,69 @@ class MainActivity : Activity() {
         say(q, true)
         val s = q.lowercase().trim()
         fun has(r: String) = Regex(r).containsMatchIn(s)
-        val dn = has("baba|bawas|less|reduce|tone down|hina|lower|ibaba|konti
+        val dn = has("baba|bawas|less|reduce|tone down|hina|lower|ibaba|konti na|onti na")
+        fun act(change: () -> String): String {
+            setAuto(false); snapshot(); lastDo = change
+            return change()
+        }
+        val tc = ctl?.transportControls
+        val noCtl = "Hindi ko makontrol ang player ngayon. I-on muna ang song info sa Mixer tab."
+        val r: String = when {
+            has("^(hi|hello|hey|uy|hoy|kumusta|kamusta|musta|good (morning|evening|afternoon)|magandang)") ->
+                pick("Uy! Ano ang pakikinggan natin ngayon?", "Hello! Handa na ang mixer. Ano ang tugtog mo?", "Hey, kumusta! Sabihin mo lang kung may gusto kang baguhin sa tunog.")
+            has("salamat|thanks|thank you|tenkyu|\\bty\\b") ->
+                pick("Walang anuman! Sabihin mo lang kung may gusto ka pang baguhin.", "Sige lang, enjoy ang tugtog!", "Anytime! Nandito lang ako.")
+            has("sino ka|ano ka|who are you|pangalan mo") ->
+                "Ako ang mix assistant ng Sound Mixer. Ako ang gumagalaw ng EQ, bass at volume para sa iyo. Hindi ako totoong AI model na nasa internet, pero marunong akong makipag-kwentuhan tungkol sa tunog."
+            has("ano.*(kaya|pwede) mo|help|tulong|paano gamitin") ->
+                "Kaya kong ayusin ang bass, vocals, init sa tenga, at putik. Kaya ko ring mag-next, pause, at i-analyze ang tunog. Subukan mo: “ang sakit sa tenga”, “linawin ang boses”, “taasan ang bass”, o “gawin mong party”."
+            has("joke|biro|patawa") ->
+                pick("Bakit hindi nagkita ang bass at treble? Kasi lagi silang nasa magkabilang dulo ng EQ!", "Ano ang paboritong pagkain ng speaker? Bass-ta!", "Bakit kinakabahan ang mic? Kasi lagi siyang pinapa-check, check, one two.")
+            has("ano.*(tumutugtog|pinapatugtog|nagpe-play|kanta|tugtog)|what.*playing") -> {
+                val md = ctl?.metadata
+                val ti = md?.getString(MediaMetadata.METADATA_KEY_TITLE)
+                if (ti == null) "Wala akong nakikitang tumutugtog. Baka kailangan pang i-on ang song info sa Mixer tab."
+                else "Ngayon: " + ti + (md.getString(MediaMetadata.METADATA_KEY_ARTIST)?.let { " – " + it } ?: "")
+            }
+            has("undo|ibalik|balik mo|bawiin|bawi ") ->
+                if (hasSnap) { restore(); "Ibinalik ko na sa dati." } else "Wala pa akong nababago, kaya wala pang maibabalik."
+            has("^(ulit|again|mas pa|pa more|more|konti pa|dagdagan pa)") ->
+                lastDo?.let { it() } ?: "Wala pa akong nagagawang pagbabago. Sabihin mo muna kung ano ang gusto mo."
+            has("mixer.*(off|patay)|(off|patay).*mixer|bypass|normal na tunog") -> { setPower(false); "Naka-OFF na ang mixer. Normal na ang tunog ngayon." }
+            has("mixer.*\\bon\\b|buksan.*mixer|i-on.*mixer") -> { setPower(true); "Naka-ON na ulit ang mixer." }
+            has("\\bpair\\b|ipares|kapares|ipareha") -> {
+                if (has("off|patay|tigil|stop|alis|disconnect")) { PairLink.stop(); "Pinatay ko na ang pair mode." }
+                else { showPairDialog(); "Binuksan ko ang Pair window. Piliin kung Host o Connector, i-on, at pumili ng device." }
+            }
+            has("\\b(next|skip)\\b|susunod") -> if (tc == null) noCtl else { tc.skipToNext(); "Sige, susunod na kanta." }
+            has("\\b(prev|previous)\\b|nakaraan|dating kanta") -> if (tc == null) noCtl else { tc.skipToPrevious(); "Balik sa nakaraang kanta." }
+            has("\\bpause\\b|tigil|hinto|\\bstop\\b|patayin") -> if (tc == null) noCtl else { tc.pause(); "Naka-pause na." }
+            has("\\bplay\\b|ituloy|simulan|patugtugin") -> if (tc == null) noCtl else { tc.play(); "Tuloy ang tugtog!" }
+            has("pagod|stress|lungkot|malungkot|antok|badtrip|bad trip|\\bsad\\b|chill|relax") ->
+                act { bump(2500.0, 12000.0, -2f); bump(60.0, 200.0, 1.5f); "Medyo mabigat ang araw, ano? Ginawa kong mas malambot at mainit ang tunog para mas relax." }
+            has("masaya|happy|party|gala|sayaw|gym|workout") ->
+                act { kB.set(0.5f); bump(6000.0, 20000.0, 2f); "Game! Dinagdagan ko ang bass at liwanag ng tunog para mas masigla." }
+            has("ganda|galing|ayos na|ok na|okay na|perfect|sarap|panalo|solid") ->
+                pick("Ayos! Masaya ako na swak na sa tenga mo.", "Nice! Sabihin mo lang kung gusto mo pang i-tweak.", "Solid! Enjoy ang tugtog.")
+            has("pangit|panget|di maganda|hindi maganda|sira|basag") ->
+                "Sorry, ayusin natin. Mas gusto mo ba ng mas malinaw na boses, mas malakas na bass, o i-on ko ang Auto?"
+            has("reset|flat|zero") -> { setAuto(false); Engine.reset(); kB.set(0f); kV.set(0.5f); "Na-reset ko na ang lahat: flat ang 32 bands, 0% bass, 0 dB gain." }
+            has("\\bauto\\b") -> { setAuto(true); "Auto mode ON. Babantayan ko ang tunog at aayusin kapag may putik, init, o boomy na bass." }
+            has("manual") -> { setAuto(false); "Manual mode na. Ikaw na ang hahawak ng bands." }
+            has("analy|report|check|kumusta ang tunog|ayos ba|ano.*tunog") -> report()
+            has("surround|3d|spacious|malawak|lawak") -> act { kSur.set(kSur.v + if (dn) -0.25f else 0.3f); if (dn) "Binawasan ko ang Surround." else "Dinagdagan ko ang Surround. Mas gumagana ito sa headphones." }
+            has("bass") -> act { kB.set(kB.v + if (dn) -0.2f else 0.2f); if (dn) "Binawasan ko ang Bass Booster." else "Dinagdagan ko ang Bass Booster. Kapag umuugong na, sabihin mo lang." }
+            has("putik|muddy|mud|malabo|bugbog|ugong") -> act { bump(150.0, 500.0, -4f); "Binawasan ko ang 150–500 Hz para mawala ang putik." }
+            has("init|harsh|matalim|sharp|sibilan|masakit|sakit.*tenga") -> act { bump(2500.0, 8000.0, -4f); "Binawasan ko ang 2.5–8 kHz para hindi na masakit sa tenga." }
+            has("vocal|boses|vox|malinaw|clear|linaw") -> act { bump(200.0, 500.0, -2f); bump(1500.0, 4500.0, 3f); "Nilinis ko ang low-mids at itinaas ang 1.5–4.5 kHz para lumabas ang boses." }
+            has("treble|bright|high|liwanag|crisp") -> act { bump(6000.0, 20000.0, if (dn) -3f else 3f); if (dn) "Binawasan ko ang treble." else "Itinaas ko ang treble para mas maliwanag." }
+            has("loud|lakas|volume|louder|hina|quiet") -> act { kV.set(kV.v + if (dn) -0.1f else 0.1f); if (dn) "Binabaan ko ang Volume Gain." else "Itinaas ko ang Volume Gain." }
+            else -> pick(
+                "Hehe, hindi ko sigurado ang ibig mong sabihin. Sabihin mo kung ano ang naririnig mo: masakit sa tenga, mahina ang boses, o may putik?",
+                "Medyo nawala ako doon. Subukan mo: “linawin ang boses”, “taasan ang bass”, o “gawin mong chill”.",
+                "Di ko pa gets, pero kaya kong ayusin ang tunog. Ano ang gusto mong marinig?"
+            )
+        }
+        ui.postDelayed({ say(r, false) }, 350)
+    }
+}
