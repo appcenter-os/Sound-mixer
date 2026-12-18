@@ -383,6 +383,90 @@ object Engine {
     }
 }
 
+object EqPresets {
+    class Preset(val name: String, val bands: FloatArray, val bass: Float, val gain: Float, val surround: Float, val custom: Boolean)
+
+    private fun curve(vararg pts: Pair<Double, Double>): FloatArray {
+        val f = DoubleArray(pts.size) { pts[it].first }
+        val v = FloatArray(pts.size) { pts[it].second.toFloat() }
+        val out = FloatArray(32)
+        for (b in 0 until 32) {
+            val fr = Engine.freqs[b]
+            out[b] = if (fr <= f[0]) v[0]
+            else if (fr >= f[f.size - 1]) v[f.size - 1]
+            else {
+                var k = 0
+                while (k < f.size - 2 && fr > f[k + 1]) k++
+                val t = ((ln(fr) - ln(f[k])) / (ln(f[k + 1]) - ln(f[k]))).toFloat()
+                v[k] + (v[k + 1] - v[k]) * t
+            }
+        }
+        return out
+    }
+
+    val builtIn: List<Preset> = listOf(
+        Preset("Normal (Flat)", FloatArray(32), 0f, 0.5f, 0f, false),
+        Preset("Chill / Relax", curve(60.0 to 2.0, 250.0 to 1.0, 1000.0 to -1.0, 4000.0 to -3.0, 12000.0 to -4.0), 0.2f, 0.45f, 0.3f, false),
+        Preset("Party / Bass Boost", curve(60.0 to 5.0, 150.0 to 4.0, 400.0 to 1.0, 1000.0 to 0.0, 4000.0 to 1.0, 12000.0 to 2.0), 0.7f, 0.55f, 0.5f, false),
+        Preset("Linaw na Boses", curve(60.0 to -2.0, 250.0 to -3.0, 1000.0 to 1.0, 3000.0 to 3.0, 8000.0 to 1.0, 16000.0 to 0.0), 0f, 0.55f, 0f, false),
+        Preset("Acoustic", curve(60.0 to 1.0, 250.0 to 0.0, 1000.0 to 1.0, 3000.0 to 2.0, 8000.0 to 1.0, 16000.0 to 0.0), 0f, 0.5f, 0.3f, false),
+        Preset("Rock", curve(60.0 to 4.0, 250.0 to 2.0, 1000.0 to -1.0, 3000.0 to 2.0, 8000.0 to 3.0, 16000.0 to 2.0), 0.3f, 0.55f, 0.4f, false),
+        Preset("Podcast / Kwentuhan", curve(60.0 to -4.0, 250.0 to -2.0, 1000.0 to 3.0, 3000.0 to 4.0, 8000.0 to 2.0, 16000.0 to 0.0), 0f, 0.6f, 0f, false)
+    )
+
+    val customs = java.util.concurrent.CopyOnWriteArrayList<Preset>()
+
+    fun all(): List<Preset> = builtIn + customs
+
+    fun loadCustoms(c: Context) {
+        customs.clear()
+        val s = c.getSharedPreferences("mix", Context.MODE_PRIVATE).getString("presets", "") ?: return
+        for (line in s.split("\n")) {
+            if (line.isEmpty()) continue
+            val parts = line.split(";")
+            if (parts.size < 2) continue
+            val nums = parts[1].split(",").mapNotNull { it.toFloatOrNull() }
+            if (nums.size < 35) continue
+            customs.add(Preset(parts[0], FloatArray(32) { nums[it] }, nums[32], nums[33], nums[34], true))
+        }
+    }
+
+    fun saveCustom(c: Context, name: String) {
+        val n = name.replace(";", ",").replace("\n", " ").take(30)
+        if (n.isEmpty()) return
+        val it = customs.iterator()
+        while (it.hasNext()) if (it.next().name == n) it.remove()
+        customs.add(Preset(n, FloatArray(32) { Engine.bands[it] }, Engine.bass, Engine.gainDb / 24f + 0.5f, Engine.surround, true))
+        persist(c)
+    }
+
+    fun deleteCustom(c: Context, idx: Int) {
+        if (idx in customs.indices) { customs.removeAt(idx); persist(c) }
+    }
+
+    private fun persist(c: Context) {
+        val sb = StringBuilder()
+        for (p in customs) {
+            sb.append(p.name.replace(";", ",").replace("\n", " ")).append(';')
+            for (x in p.bands) sb.append(x).append(',')
+            sb.append(p.bass).append(',').append(p.gain).append(',').append(p.surround).append('\n')
+        }
+        c.getSharedPreferences("mix", Context.MODE_PRIVATE).edit().putString("presets", sb.toString()).apply()
+    }
+}
+
+object SleepTimer {
+    @Volatile var active = false
+    @Volatile var endAt = 0L
+    fun set(min: Int) {
+        if (min <= 0) { cancel(); return }
+        active = true
+        endAt = SystemClock.uptimeMillis() + min * 60000L
+    }
+    fun cancel() { active = false; endAt = 0L }
+    fun remainingMs(): Long = if (active) max(0L, endAt - SystemClock.uptimeMillis()) else 0L
+}
+
 const val AUDIO_PORT = 47475
 
 object PcmSpectrum {
@@ -1739,6 +1823,12 @@ class MainActivity : Activity() {
 
     private val loop = object : Runnable {
         override fun run() {
+            if (SleepTimer.active && SleepTimer.remainingMs() <= 0L) {
+                SleepTimer.active = false
+                try { ctl?.transportControls?.pause() } catch (e: Throwable) {}
+                try { Broadcaster.stop() } catch (e: Throwable) {}
+                Toast.makeText(this@MainActivity, "Sleep timer: huminto ang tugtog. Good night!", Toast.LENGTH_LONG).show()
+            }
             val granted = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
             val nowT = SystemClock.uptimeMillis()
             val playingNow = ctl?.playbackState?.state == PlaybackState.STATE_PLAYING
@@ -1753,7 +1843,7 @@ class MainActivity : Activity() {
                 else if (playingNow && nowT - Engine.lastFft > 4000) "Naghihintay ng data mula sa Android…"
                 else if (!Engine.enabled) "Naka-OFF ang mixer. Normal ang tunog."
                 else Engine.note
-            if (tab == 0) setT(st, "Players connected: " + Engine.count() + "\n" + note + (if (PairLink.on) "\n" + PairLink.statusText() else ""))
+            if (tab == 0) setT(st, "Players connected: " + Engine.count() + "\n" + note + (if (SleepTimer.active) "\nSleep timer: " + fmtT(SleepTimer.remainingMs()) + " natitira" else "") + (if (PairLink.on) "\n" + PairLink.statusText() else ""))
             updateMedia()
             if (tab == 1) { setT(eqSt, if (Engine.auto) "Auto: " + note else "Manual: drag the bands."); if (Engine.auto) eqv.invalidate() }
             if (tab == 2) setT(an, note)
@@ -1852,6 +1942,7 @@ class MainActivity : Activity() {
             requestPermissions(need.toTypedArray(), 1)
         }
         startForegroundService(Intent(this, MixerService::class.java))
+        EqPresets.loadCustoms(applicationContext)
         build()
         loop.run()
         Choreographer.getInstance().postFrameCallback(frameCb)
@@ -1953,6 +2044,14 @@ class MainActivity : Activity() {
         ttl.typeface = Typeface.DEFAULT_BOLD
         ttl.letterSpacing = 0.14f
         hdr.addView(ttl, lp(0, -2, 1f))
+        val timerBtn = tv("\u23F2", 17f, TX)
+        timerBtn.gravity = Gravity.CENTER
+        timerBtn.setPadding(dp(12), dp(8), dp(12), dp(8))
+        timerBtn.background = bg(0x40FFFFFF, 16)
+        timerBtn.setOnClickListener { showSleepDialog() }
+        val tml = lp(-2, -2)
+        tml.rightMargin = dp(6)
+        hdr.addView(timerBtn, tml)
         pairTv = tv("PAIR", 13f, TX)
         pairTv.gravity = Gravity.CENTER
         pairTv.setPadding(dp(12), dp(8), dp(12), dp(8))
@@ -2264,6 +2363,7 @@ class MainActivity : Activity() {
             val top = LinearLayout(this)
             top.gravity = Gravity.CENTER_VERTICAL
             top.addView(seg, lp(dp(210), -2))
+            top.addView(mixBtn(), lp(-2, -2))
             eqSt.setPadding(dp(12), 0, dp(12), 0)
             top.addView(eqSt, lp(0, -2, 1f))
             rs.setPadding(dp(16), dp(10), dp(16), dp(10))
@@ -2274,6 +2374,9 @@ class MainActivity : Activity() {
             c.addView(eqv, el)
         } else {
             c.addView(seg)
+            val mxl = lp(-2, -2)
+            mxl.topMargin = dp(8)
+            c.addView(mixBtn(), mxl)
             eqSt.setPadding(dp(4), dp(8), 0, dp(8))
             c.addView(eqSt)
             c.addView(eqv, lp(-1, 0, 1f))
@@ -2522,6 +2625,94 @@ class MainActivity : Activity() {
         return card
     }
 
+    private fun showSleepDialog() {
+        val mins = intArrayOf(0, 10, 20, 30, 45, 60, 90)
+        val names = arrayOf("Off", "10 min", "20 min", "30 min", "45 min", "1 oras", "1.5 oras")
+        AlertDialog.Builder(this)
+            .setTitle("Sleep Timer")
+            .setItems(names) { _, i ->
+                val m = mins[i]
+                if (m <= 0) SleepTimer.cancel() else SleepTimer.set(m)
+                Toast.makeText(this, if (m <= 0) "Sleep timer: naka-off" else "Sleep timer: $m minuto. Hihinto ang tugtog pagkatapos.", Toast.LENGTH_SHORT).show()
+            }
+            .show()
+    }
+
+    private fun applyPreset(p: EqPresets.Preset) {
+        setAuto(false)
+        for (i in 0 until 32) Engine.bands[i] = p.bands[i].coerceIn(-12f, 12f)
+        Engine.requestApply()
+        kB.set(p.bass.coerceIn(0f, 1f))
+        kV.set(p.gain.coerceIn(0f, 1f))
+        kSur.set(p.surround.coerceIn(0f, 1f))
+        eqv.invalidate()
+        Toast.makeText(this, "Mix: " + p.name, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun mixBtn(): TextView {
+        val b = tv("\uD83C\uDF9A Mga Mix \u25BE", 14f, DARK)
+        b.gravity = Gravity.CENTER
+        b.setPadding(dp(14), dp(10), dp(14), dp(10))
+        b.background = bg(CYAN, 14)
+        b.setOnClickListener { showMixMenu() }
+        return b
+    }
+
+    private fun showMixMenu() {
+        val items = EqPresets.all()
+        val labels = ArrayList<String>()
+        for (p in items) labels.add((if (p.custom) "\u2605 " else "") + p.name)
+        labels.add("\uFF0B I-save ang kasalukuyang tunog")
+        labels.add("\uD83D\uDDD1 Burahin ang custom mix")
+        AlertDialog.Builder(this)
+            .setTitle("Piliin ang mix")
+            .setItems(labels.toTypedArray()) { _, i ->
+                when {
+                    i < items.size -> applyPreset(items[i])
+                    i == items.size -> saveMixDialog()
+                    else -> deleteMixDialog()
+                }
+            }
+            .show()
+    }
+
+    private fun saveMixDialog() {
+        val et = EditText(this)
+        et.hint = "Pangalan ng mix"
+        et.setHintTextColor(MUTED)
+        et.setTextColor(TX)
+        et.setSingleLine(true)
+        et.setPadding(dp(16), dp(14), dp(16), dp(14))
+        AlertDialog.Builder(this)
+            .setTitle("I-save ang kasalukuyang tunog")
+            .setView(et)
+            .setPositiveButton("Save") { _, _ ->
+                val n = et.text.toString().trim()
+                if (n.isEmpty()) Toast.makeText(this, "Walang pangalan, hindi na-save.", Toast.LENGTH_SHORT).show()
+                else {
+                    EqPresets.saveCustom(this, n)
+                    Toast.makeText(this, "Na-save ang mix: " + n, Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun deleteMixDialog() {
+        if (EqPresets.customs.isEmpty()) {
+            Toast.makeText(this, "Wala kang custom mix na mabubura.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val names = Array(EqPresets.customs.size) { EqPresets.customs[it].name }
+        AlertDialog.Builder(this)
+            .setTitle("Burahin ang custom mix")
+            .setItems(names) { _, i ->
+                EqPresets.deleteCustom(this, i)
+                Toast.makeText(this, "Nabura ang " + names[i], Toast.LENGTH_SHORT).show()
+            }
+            .show()
+    }
+
     private fun startLive() {
         if (Build.VERSION.SDK_INT < 29) {
             Toast.makeText(this, "Kailangan ng Android 10 pataas para sa Live.", Toast.LENGTH_LONG).show()
@@ -2730,6 +2921,15 @@ class MainActivity : Activity() {
                 if (has("off|patay|tigil|stop|alis|disconnect")) { PairLink.stop(); "Pinatay ko na ang pair mode." }
                 else { showPairDialog(); "Binuksan ko ang Pair window. Piliin kung Host o Connector, i-on, at pumili ng device." }
             }
+            has("sleep timer|\\btimer\\b|matulog|tulog|good night|\\bsleep\\b") -> {
+                val num = Regex("(\\d+)").find(s)?.value?.toIntOrNull()
+                when {
+                    has("cancel|alis|tanggal|tigil|off|patay") -> { SleepTimer.cancel(); "Inalis ko na ang sleep timer." }
+                    num != null -> { SleepTimer.set(num); "Itinakda ang sleep timer sa $num minuto. Hihinto ang tugtog pagkatapos. Good night!" }
+                    else -> { SleepTimer.set(30); "Itinakda ko ang 30 minutong sleep timer. Sabihin mo lang ang minuto kung iba ang gusto mo, halimbawa \"sleep timer 15\". Good night!" }
+                }
+            }
+            has("\\bmix\\b|mixes|preset") -> { showMixMenu(); "Binuksan ko ang menu ng mga mix. Piliin mo ang gusto mo!" }
             has("\\b(next|skip)\\b|susunod") -> if (tc == null) noCtl else { tc.skipToNext(); "Sige, susunod na kanta." }
             has("\\b(prev|previous)\\b|nakaraan|dating kanta") -> if (tc == null) noCtl else { tc.skipToPrevious(); "Balik sa nakaraang kanta." }
             has("\\bpause\\b|tigil|hinto|\\bstop\\b|patayin") -> if (tc == null) noCtl else { tc.pause(); "Naka-pause na." }
